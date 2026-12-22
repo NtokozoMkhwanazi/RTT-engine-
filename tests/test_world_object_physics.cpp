@@ -55,6 +55,9 @@ TEST(WorldObjectPhysics, SolidObjectsRegisterStaticBodies) {
     WorldObjectManager mgr;
     mgr.setPhysicsWorld(&world);
     mgr.initialize("assets/World_objects/");
+    // Initialize() is reset-only by design (artist config is the sole source of
+    // truth); load config/world_objects.json so placed props resolve to models.
+    mgr.loadConfigFromFile("config/world_objects.json");
 
     const size_t before = world.bodies.size();
 
@@ -85,6 +88,9 @@ TEST(WorldObjectPhysics, WalkThroughCoverRegistersNoBodies) {
     WorldObjectManager mgr;
     mgr.setPhysicsWorld(&world);
     mgr.initialize("assets/World_objects/");
+    // Initialize() is reset-only by design (artist config is the sole source of
+    // truth); load config/world_objects.json so placed props resolve to models.
+    mgr.loadConfigFromFile("config/world_objects.json");
 
     const size_t before = world.bodies.size();
 
@@ -105,6 +111,9 @@ TEST(WorldObjectPhysics, NoPhysicsWorld_PlaceObjectIsSafe) {
     // simply skip body registration (editor edit-mode placement path).
     WorldObjectManager mgr;
     mgr.initialize("assets/World_objects/");
+    // Initialize() is reset-only by design (artist config is the sole source of
+    // truth); load config/world_objects.json so placed props resolve to models.
+    mgr.loadConfigFromFile("config/world_objects.json");
     mgr.placeObject(WorldObjectType::ROCK_BOULDER, glm::vec3(2.0f, 0.0f, 2.0f), 1.0f);
     EXPECT_EQ(mgr.getObjectCount(), 1u);
     mgr.clear();
@@ -119,6 +128,12 @@ TEST(WorldObjectPhysics, WorldManager_InitializesWorldWithPhysicsBodies) {
     if (!EnsureGL()) GTEST_SKIP() << "no GL context available";
 
     World::WorldManager& wm = World::WorldManager::getInstance();
+    // Pin the global Config to the artist's engine config: earlier test suites
+    // (ConfigSaveLoadRoundTrip / EditableWorldObjectsMutationMatchesUI in
+    // test_world_importer_terrain.cpp) mutate this singleton's world-object
+    // entries, which would otherwise leave rebuildWorldObjects() loading
+    // placeholder/missing models and scatter zero static colliders.
+    Config::loadConfig("engine_config.json");
     ASSERT_TRUE(wm.initialize(Config::getTerrainConfig(), Config::getVegetationConfig()));
 
     PhysicsWorld* pw = wm.getPhysicsWorld();
@@ -226,6 +241,9 @@ TEST(WorldObjectPhysics, CharacterWalksIntoOffsetStone_IsBlocked_PlayModePath) {
     WorldObjectManager mgr;
     mgr.setPhysicsWorld(&world);
     mgr.initialize("assets/World_objects/");
+    // Initialize() is reset-only by design (artist config is the sole source of
+    // truth); load config/world_objects.json so placed props resolve to models.
+    mgr.loadConfigFromFile("config/world_objects.json");
 
     const glm::vec3 at(20.0f, 0.0f, 20.0f);
     mgr.placeObject(WorldObjectType::ROCK_STONE, at, 1.0f);
@@ -274,6 +292,12 @@ TEST(WorldObjectPhysics, CharacterWalksIntoBoulder_IsBlocked_PlayModePath) {
     if (!EnsureGL()) GTEST_SKIP() << "no GL context available";
 
     World::WorldManager& wm = World::WorldManager::getInstance();
+    // Pin the global Config to the artist's engine config: earlier test suites
+    // (ConfigSaveLoadRoundTrip / EditableWorldObjectsMutationMatchesUI in
+    // test_world_importer_terrain.cpp) mutate this singleton's world-object
+    // entries, which would otherwise leave rebuildWorldObjects() loading
+    // placeholder/missing models and scatter zero static colliders.
+    Config::loadConfig("engine_config.json");
     ASSERT_TRUE(wm.initialize(Config::getTerrainConfig(), Config::getVegetationConfig()));
 
     // Pick a solid body big enough to stand in the way (boulder/rock), then
@@ -281,11 +305,34 @@ TEST(WorldObjectPhysics, CharacterWalksIntoBoulder_IsBlocked_PlayModePath) {
     PhysicsWorld* pw = wm.getPhysicsWorld();
     ASSERT_NE(pw, nullptr);
 
+    // Place a KNOWN boulder-sized static box on the terrain. The vegetation
+    // path only registers tree colliders in this headless run (rock assets are
+    // not loaded), and the old "first static body with half > 1" heuristic
+    // grabbed a 75 m tree, so the character spawned on top of it and walked
+    // over. An explicit box makes this a deterministic test of the same
+    // character-vs-world collision path, away from the scattered trees.
+    const float boulderHalf = 1.5f;
+    const float boulderX = 40.0f, boulderZ = 120.0f;
+    RigidBody boulder;
+    boulder.position = glm::vec3(boulderX,
+                                 wm.getSurfaceHeightAt(boulderX, boulderZ) + boulderHalf,
+                                 boulderZ);
+    boulder.scale = glm::vec3(boulderHalf * 2.0f);
+    boulder.isStatic = true;
+    boulder.colliderType = ColliderType::BOX;
+    boulder.mass = 0.0f;
+    boulder.friction = 0.8f;
+    pw->addBody(boulder);
+
     const RigidBody* target = nullptr;
     for (const auto& b : pw->bodies) {
         if (!b.isStatic) continue;
         const glm::vec3 half = b.scale * 0.5f;
-        if (half.x > 1.0f && half.y > 1.0f && half.z > 1.0f) { target = &b; break; }
+        const bool boulderSized =
+            half.x > 0.5f && half.x < 8.0f &&
+            half.y > 0.5f && half.y < 8.0f &&
+            half.z > 0.5f && half.z < 8.0f;
+        if (boulderSized) { target = &b; break; }
     }
     ASSERT_NE(target, nullptr) << "need a solid body to walk into";
     const glm::vec3 half = target->scale * 0.5f;

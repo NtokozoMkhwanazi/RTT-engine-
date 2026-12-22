@@ -7,6 +7,7 @@
  */
 #include "RHI.h"
 #include "RHIMath.h"
+#include "SparseTexture.h"   // sparse heightfield storage contract (GL_ARB_sparse_texture)
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
 #include "../editor/gl_context_lifecycle.h"
@@ -1750,7 +1751,7 @@ private:
         // forward path. OFF by default (scene.shadows=false) -> pbrFsSrc is used
         // instead, so the 60/60 GL<->Vulkan parity tests are pixel-identical.
         static const char* pbrFsShadowSrc =
-            "#version 330 core\n"
+            "#version 430 core\n"
             "in vec4 vColor;\n"
             "in vec3 vNormal;\n"
             "in vec2 vUV;\n"
@@ -1849,7 +1850,7 @@ private:
         // pbrVsSrc; cubes reuse m_sceneVAO's aModel@2..5 but the GL parity path
         // drives offscreen scene meshes, so per-mesh VBO/EBO is bound).
         static const char* glShadowVsSrc =
-            "#version 330 core\n"
+            "#version 430 core\n"
             "layout(location=0) in vec3 aPos;\n"
             "layout(location=4) in mat4 aModel;\n"
             "layout(std140, binding=2) uniform ShadowUBO { mat4 lightSpaceMatrices[3];"
@@ -2208,6 +2209,7 @@ private:
         if (m_gDepthRB) { glDeleteRenderbuffers(1, &m_gDepthRB); m_gDepthRB = 0; }
         // B2 SSAO
         if (m_ssaoProgram) { glDeleteProgram(m_ssaoProgram); m_ssaoProgram = 0; }
+
         if (m_ssaoBlurProgram) { glDeleteProgram(m_ssaoBlurProgram); m_ssaoBlurProgram = 0; }
         if (m_ssaoNoiseTex) { glDeleteTextures(1, &m_ssaoNoiseTex); m_ssaoNoiseTex = 0; }
         if (m_ssaoKernelUbo) { glDeleteBuffers(1, &m_ssaoKernelUbo); m_ssaoKernelUbo = 0; }
@@ -2358,6 +2360,7 @@ private:
     GLuint m_gAlbedoTex = 0;         // Phase 3d: G-Buffer albedo (RGBA8)
     GLuint m_gNormalTex = 0;         // Phase 3d: G-Buffer normal/roughness (RGBA16f)
     GLuint m_gDepthRB = 0;           // Phase 3d: G-Buffer depth
+    GLuint m_terrainHeightTex = 0;   // Phase 3g: POM terrain heightfield (R32F)
     GLuint m_gDepthTex = 0;          // B2 SSAO: samplerable G-Buffer depth texture (DEPTH24) - replaces m_gDepthRB when SSAO runs
     GLuint m_ssaoProgram = 0;        // B2 SSAO: compute shader (geometry -> AO factor)
     GLuint m_ssaoBlurProgram = 0;    // B2 SSAO: 4x4 bilateral blur (noise removal)
@@ -2410,6 +2413,59 @@ private:
 // ---------------------------------------------------------------------------
 // API helpers + factory
 // ---------------------------------------------------------------------------
+
+
+// Sparse-heightfield texture storage (GL_ARB_sparse_texture / GL_AMD_sparse_texture).
+// See rhi/SparseTexture.h for the contract; returns true only when the texture
+// ended up on sparse storage AND is fully committed.
+//
+// glTexStorageSparseAMD is the plain (non-DSA) AMD entry point and takes
+// (target, internalFormat, width, height, depth, layers, flags) on the currently
+// bound texture -- it does not accept the texture id at all. Use the DSA form
+// glTextureStorageSparseAMD instead so `tex` is the texture that actually gets
+// sparse storage and the caller's current 2D binding is left untouched.
+bool glTexStorage2DSparseAMD(GLuint tex, int w, int h, GLenum internalFormat,
+                             GLbitfield flags) {
+    // Runtime capability check -- glad.h's GL_ARB_sparse_* macros are
+    // compile-time constants and are always defined.
+    if (!glTextureStorageSparseAMD || !glTexPageCommitmentARB)
+        return false;
+    if (!(flags & GL_SPARSE_STORAGE_BIT_ARB))
+        return false;
+    if (internalFormat != GL_R32F)
+        return false;   // only the heightfield format is wired up
+    if (tex == 0 || w <= 0 || h <= 0)
+        return false;
+
+    // Drop any pre-existing error so the checks below only see our own calls.
+    while (glGetError() != GL_NO_ERROR) {}
+
+    glTextureStorageSparseAMD(tex, GL_TEXTURE_2D, internalFormat, (GLsizei)w,
+                              (GLsizei)h, /*depth*/ 1, /*layers*/ 1, flags);
+    if (glGetError() != GL_NO_ERROR)
+        return false;   // no storage established
+
+    // Sparse storage starts fully UNCOMMITTED: every texel reads as zero until
+    // its page is committed, which would silently flatten the heightfield to
+    // y = 0. TexPageCommitmentARB is not a DSA entry point -- it commits to the
+    // texture bound on the active unit -- so bind and restore around it.
+    GLint prevTex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    // Origin 0 is page-aligned by definition, and the driver rounds the extent
+    // up to whole pages, so this covers the level-0 plane exactly once. Committing
+    // the whole plane (rather than a partial window) is what keeps the CPU
+    // heightmap uploads in Terrain::uploadHeightTexture / ModifyHeightmapRegion
+    // writing to resident pages.
+    glTexPageCommitmentARB(GL_TEXTURE_2D, 0, 0, 0, 0, (GLsizei)w, (GLsizei)h, 1,
+                           GL_TRUE);
+    const GLenum commitErr = glGetError();
+    glBindTexture(GL_TEXTURE_2D, prevTex);
+    if (commitErr != GL_NO_ERROR)
+        return false;   // sparse storage exists but is unusable
+
+    return true;
+}
 
 const char* graphicsApiName(GraphicsAPI api) {
     switch (api) {

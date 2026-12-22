@@ -101,7 +101,7 @@ public:
         for (auto& system : m_systems) {
             auto* typedSystem = dynamic_cast<TypedSystemBase*>(system.get());
             if (typedSystem) {
-                typedSystem->setManagers(&m_entityManager, &m_componentManager);
+                typedSystem->setManagers(&m_entityManager, &m_componentManager, &m_archetypeManager);
             }
         }
 
@@ -509,6 +509,15 @@ public:
         // Initialize the system if world is already initialized
         if (m_initialized) {
             system->init();
+        }
+    }
+
+    // Bind a system's legacy + archetype managers so it can be ticked
+    // independently of World::update() (the editor ticks PhysicsSystem alone).
+    void bindSystem(System* system) {
+        if (!system) return;
+        if (auto* typedSystem = dynamic_cast<TypedSystemBase*>(system)) {
+            typedSystem->setManagers(&m_entityManager, &m_componentManager, &m_archetypeManager);
         }
     }
 

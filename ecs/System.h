@@ -3,6 +3,7 @@
 #include "Entity.h"
 #include "EntityManager.h"
 #include "ComponentManager.h"
+#include "ArchetypeManager.h"
 #include <vector>
 #include <functional>
 #include <memory>
@@ -166,7 +167,8 @@ protected:
 class TypedSystemBase {
 public:
     virtual ~TypedSystemBase() = default;
-    virtual void setManagers(EntityManager* em, ComponentManager* cm) = 0;
+    virtual void setManagers(EntityManager* em, ComponentManager* cm,
+                             ArchetypeManager<>* am = nullptr) = 0;
 };
 
 /**
@@ -178,9 +180,11 @@ public:
     /**
      * Set managers (called by World before update)
      */
-    void setManagers(EntityManager* em, ComponentManager* cm) override {
+    void setManagers(EntityManager* em, ComponentManager* cm,
+                     ArchetypeManager<>* am = nullptr) override {
         m_entityManager = em;
         m_componentManager = cm;
+        m_archetypeManager = am;
     }
     
     /**
@@ -188,8 +192,13 @@ public:
      */
     template<typename T>
     T* getComponent(EntityID entityID) {
-        if (!m_componentManager) return nullptr;
-        return m_componentManager->getComponent<T>(entityID);
+        if (m_componentManager) {
+            if (T* c = m_componentManager->getComponent<T>(entityID)) return c;
+        }
+        // Entities created via createEntityWithComponents/addComponentArchetype
+        // live in ArchetypeManager, not the legacy ComponentManager.
+        if (m_archetypeManager) return m_archetypeManager->getComponent<T>(entityID);
+        return nullptr;
     }
     
     /**
@@ -197,8 +206,8 @@ public:
      */
     template<typename T>
     bool hasComponent(EntityID entityID) {
-        if (!m_componentManager) return false;
-        return m_componentManager->hasComponent<T>(entityID);
+        if (m_componentManager && m_componentManager->hasComponent<T>(entityID)) return true;
+        return m_archetypeManager && m_archetypeManager->hasComponent<T>(entityID);
     }
     
     /**
@@ -211,9 +220,15 @@ public:
                 continue;
             }
             
-            // Get all components
+            // Get all components (legacy store first, archetype storage fallback)
+            auto fetch = [&](auto* p) {
+                using T = std::remove_pointer_t<decltype(p)>;
+                T* c = componentManager.getComponent<T>(entityID);
+                if (!c && m_archetypeManager) c = m_archetypeManager->getComponent<T>(entityID);
+                return c;
+            };
             auto components = std::make_tuple(
-                componentManager.getComponent<Components>(entityID)...
+                fetch(static_cast<Components*>(nullptr))...
             );
             
             // Check if all components exist
@@ -233,6 +248,7 @@ public:
 protected:
     EntityManager* m_entityManager = nullptr;
     ComponentManager* m_componentManager = nullptr;
+    ArchetypeManager<>* m_archetypeManager = nullptr;
 };
 
 } // namespace ecs

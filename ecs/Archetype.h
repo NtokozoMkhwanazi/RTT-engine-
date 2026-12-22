@@ -220,20 +220,39 @@ public:
         return index;
     }
 
-    bool removeEntity(EntityID entityID) {
+    /**
+     * Remove an entity from this chunk.
+     *
+     * `movedOut` receives the entity that was swap-removed INTO the freed slot
+     * (INVALID_ENTITY_ID when the removed entity was last). Callers MUST use it
+     * to repair that entity's stored index - see ArchetypeManager::removeAtAndRepair.
+     */
+    bool removeEntity(EntityID entityID, EntityID* movedOut = nullptr) {
         for (size_t i = 0; i < m_size; ++i) {
             if (m_entities[i] == entityID) {
-                removeAt(i);
+                EntityID moved = removeAt(i);
+                if (movedOut) *movedOut = moved;
                 return true;
             }
         }
+        if (movedOut) *movedOut = INVALID_ENTITY_ID;
         return false;
     }
 
-    void removeAt(size_t index) {
+    /**
+     * Swap-remove the entity at `index` (the last entity is memcpy'd into the
+     * freed slot so storage stays dense).
+     *
+     * @return the entity that was moved into `index`, or INVALID_ENTITY_ID when
+     *         nothing moved (the removed entity was already last). Ignoring the
+     *         return value leaves that entity's location index stale, which
+     *         makes lookups read uninitialized component memory.
+     */
+    EntityID removeAt(size_t index) {
         assert(index < m_size && "Index out of bounds");
         size_t lastIndex = m_size - 1;
-        
+        EntityID moved = (index == lastIndex) ? INVALID_ENTITY_ID : m_entities[lastIndex];
+
         for (size_t compIdx = 0; compIdx < m_componentTypes.size(); ++compIdx) {
             size_t elemSize = m_componentSizes[compIdx];
             void* srcData = getComponentPtrRaw(compIdx, lastIndex);
@@ -242,6 +261,7 @@ public:
         }
         m_entities[index] = m_entities[lastIndex];
         m_size--;
+        return moved;
     }
 
     EntityID getEntity(size_t index) const {
@@ -347,12 +367,15 @@ public:
         return {chunkIndex, index};
     }
 
-    bool removeEntity(EntityID entityID) {
+    bool removeEntity(EntityID entityID, EntityID* movedOut = nullptr) {
         for (size_t i = 0; i < m_chunks.size(); ++i) {
-            if (m_chunks[i].removeEntity(entityID)) {
+            EntityID moved = INVALID_ENTITY_ID;
+            if (m_chunks[i].removeEntity(entityID, &moved)) {
+                if (movedOut) *movedOut = moved;
                 return true;
             }
         }
+        if (movedOut) *movedOut = INVALID_ENTITY_ID;
         return false;
     }
 

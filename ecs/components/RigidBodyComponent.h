@@ -67,7 +67,7 @@ struct RigidBodyComponent : public Component {
     int collisionLayer = ::LAYER_DYNAMIC;
 
     // Advanced physics properties (for fluid dynamics, etc.)
-    float buoyancyFactor = 0.0f;
+    float buoyancyFactor = 0.6f;   // default > 0 so fluid volumes float bodies
     float density = 1000.0f;  // kg/m³
     float staticFriction = 0.5f;
     float dynamicFriction = 0.3f;

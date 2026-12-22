@@ -18,6 +18,7 @@
 #include "../../modelSystem/Model.h"
 #include "../../modelSystem/ModelManager.h"
 #include "../../shaderSystem/Shader.h"
+#include "../../lighting/LightingEnvironment.h"   // canonical sun (matches terrain/vegetation)
 #include <glm/glm.hpp>
 #include <vector>
 #include <iostream>
@@ -32,6 +33,20 @@ class ModelRenderSystem : public TypedSystem<TransformComponent, ModelComponent>
 public:
     ModelRenderSystem() = default;
     ~ModelRenderSystem() = default;
+
+    /**
+     * Light position handed to the forward model shader (FS.glsl). FS.glsl
+     * derives its direction as normalize(lightPos - FragPos), so this must be a
+     * point FAR along the shared sun direction rather than a nearby absolute
+     * position: the old hardcoded (10, 15, 10) sat ~90 m below the terrain
+     * surface (the scene is at y ~ 103), so every loaded model received no
+     * direct light - only the 0.2 ambient term - and looked dark/untextured.
+     * The canonical sun keeps models lit from the same angle as the terrain
+     * splat and the vegetation pass (SimpleWorldRenderer).
+     */
+    static glm::vec3 sunLightPos() {
+        return LightingEnvironment::Instance().sunDirection * 10000.0f;
+    }
 
     /**
      * Set the world pointer
@@ -52,6 +67,9 @@ public:
     }
     bool m_layerVisible[LayerComponent::kMaxLayers] =
         {true,true,true,true,true,true,true,true};
+    // Skeleton-only debug view sets this false to hide all model meshes.
+    void setModelsVisible(bool v) { m_modelsVisible = v; }
+    bool m_modelsVisible = true;
 
 /**
        * Render a single static model entity (internal helper)
@@ -241,6 +259,7 @@ public:
  */
 void render() override {
     if (!m_renderer) return;
+    if (!m_modelsVisible) { m_visibleCount = 0; return; }
     if (!m_world || m_world->getEntityCount() == 0) return;
     
     int rendered = 0;
@@ -290,7 +309,7 @@ void render() override {
                 m_skinShader->setMat4("projection", m_projectionMatrix);
                 m_skinShader->setMat4("view", m_viewMatrix);
                 m_skinShader->setMat4("model", modelMatrix);
-                m_skinShader->setVec3("lightPos", glm::vec3(10.0f, 15.0f, 10.0f));
+                m_skinShader->setVec3("lightPos", sunLightPos());
                 m_skinShader->setVec3("viewPos", m_cameraPos);
                 m_skinShader->setInt("uDisableInstancing", 1);
                 m_skinShader->setInt("uDisableSkinning", 1);
@@ -332,6 +351,7 @@ void render() override {
      * Render animated models with skinning
      */
     void renderAnimated() {
+        if (!m_modelsVisible) return;
         if (!m_renderer || !m_skinShader || !m_world || m_world->getEntityCount() == 0) return;
 
         // Immediate skinning pass: each animated model sets its own bone palette
@@ -377,7 +397,7 @@ void render() override {
                 m_skinShader->setMat4("projection", m_projectionMatrix);
                 m_skinShader->setMat4("view", m_viewMatrix);
                 m_skinShader->setMat4("model", ch->modelMatrix());
-                m_skinShader->setVec3("lightPos", glm::vec3(10.0f, 15.0f, 10.0f));
+                m_skinShader->setVec3("lightPos", sunLightPos());
                 m_skinShader->setVec3("viewPos", m_cameraPos);
                 m_skinShader->setInt("uDisableInstancing", 1);
                 m_skinShader->setInt("uDisableSkinning", 0);
@@ -464,7 +484,7 @@ void render() override {
         m_skinShader->setMat4("projection", m_projectionMatrix);
         m_skinShader->setMat4("view", m_viewMatrix);
         m_skinShader->setMat4("model", modelMatrix);
-        m_skinShader->setVec3("lightPos", glm::vec3(10.0f, 15.0f, 10.0f));
+        m_skinShader->setVec3("lightPos", sunLightPos());
         m_skinShader->setVec3("viewPos", m_cameraPos);
         m_skinShader->setInt("uDisableInstancing", 1);
         m_skinShader->setInt("uDisableSkinning", 0);

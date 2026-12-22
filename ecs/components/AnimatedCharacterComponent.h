@@ -161,10 +161,13 @@ struct AnimatedCharacterComponent : public Component {
                 it->active = false;
                 it = activeBlendLayers.erase(it);
             } else {
+                // TRS/slerp blend (BlendBoneMatrixTRS): linear matrix lerp
+                // shrinks bone basis vectors mid-fade and squashes the limbs.
                 const size_t n = std::min(outMatrices.size(), it->boneSnapshot.size());
                 for (size_t b = 0; b < n; ++b)
-                    outMatrices[b] = outMatrices[b] * (1.0f - it->weight)
-                                         + it->boneSnapshot[b] * it->weight;
+                    outMatrices[b] = BlendBoneMatrixTRS(outMatrices[b],
+                                                        it->boneSnapshot[b],
+                                                        it->weight);
                 ++it;
             }
         }

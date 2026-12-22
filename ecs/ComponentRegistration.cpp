@@ -10,6 +10,7 @@
 
 #include "Archetype.h"
 #include "components/Components.h"
+#include "components/AnimatedCharacterComponent.h"
 #include "components/AnimatorComponent.h"
 #include "components/CameraComponent.h"
 #include "components/GeospatialComponent.h"
@@ -55,4 +56,10 @@ ECS_REGISTER_COMPONENT(ecs::WorldObjectComponent);
 ECS_REGISTER_COMPONENT(ecs::MotionMatchingComponent);
 ECS_REGISTER_COMPONENT(ecs::GeospatialComponent);
 ECS_REGISTER_COMPONENT(ecs::PredictionComponent);
+// Both hold std::unique_ptr / std::vector / SkeletonComponent and are far larger
+// than the 128-byte fallback slot. Unregistered, their chunk layout overlapped
+// neighbour entities, which surfaced as a corrupt std::vector inside
+// AnimatedCharacterComponent and a SIGSEGV in tickInertialBlender.
+ECS_REGISTER_COMPONENT(ecs::AnimatedCharacterComponent);
+ECS_REGISTER_COMPONENT(ecs::ModelAnimatorComponent);
 } // namespace

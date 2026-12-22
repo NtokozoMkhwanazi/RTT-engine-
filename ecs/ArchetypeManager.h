@@ -47,12 +47,28 @@ public:
         info.alignment = alignof(T);
         info.create = []() -> void* { return new T(); };
         info.destroy = [](void* ptr) { delete static_cast<T*>(ptr); };
-        info.copy = [](void* dst, const void* src) { 
-            new (dst) T(*static_cast<const T*>(src)); 
-        };
-        info.move = [](void* dst, void* src) {
-            new (dst) T(std::move(*static_cast<T*>(src)));
-        };
+        // Copyable components use their real copy constructor (deep-copying
+        // std::string / std::vector members). Non-copyable components (e.g.
+        // unique_ptr owners like AnimatedCharacterComponent) use the move
+        // constructor so ownership transfers cleanly on archetype migration.
+        if constexpr (std::is_copy_constructible_v<T>) {
+            info.copy = [](void* dst, const void* src) {
+                new (dst) T(*static_cast<const T*>(src));
+            };
+        } else if constexpr (std::is_move_constructible_v<T>) {
+            info.copy = [](void* dst, const void* src) {
+                new (dst) T(std::move(*const_cast<T*>(static_cast<const T*>(src))));
+            };
+        } else {
+            info.copy = nullptr;  // fallback to byte copy
+        }
+        if constexpr (std::is_move_constructible_v<T>) {
+            info.move = [](void* dst, void* src) {
+                new (dst) T(std::move(*static_cast<T*>(src)));
+            };
+        } else {
+            info.move = nullptr;
+        }
         info.name = typeid(T).name();
 
         s_registry[typeID] = info;
@@ -163,7 +179,13 @@ public:
      */
     template<typename T>
     void registerComponent() {
+        // Register BOTH registries: ComponentRegistry supplies the copy/move
+        // constructors used by archetype migration, ComponentSizeRegistry the
+        // chunk layout sizes. Without the copy ctor, copyComponentsToNewLocation
+        // falls back to memcpy with a 64-byte size, truncating large components
+        // (Transform/Mesh) and corrupting std::string members (Geospatial).
         ComponentRegistry::registerType<T>();
+        detail::ComponentSizeRegistry::instance().registerType<T>(getComponentTypeID<T>());
     }
 
     /**
@@ -171,6 +193,8 @@ public:
      */
     template<typename... Components>
     EntityID createEntity(EntityID entityID) {
+        // Make every component type known to both registries before layout.
+        (registerComponent<std::remove_cv_t<std::remove_reference_t<Components>>>(), ...);
         // Build the archetype from component types
         Archetype::ComponentTypeList componentTypes = {
             getComponentTypeID<Components>()...
@@ -203,6 +227,7 @@ public:
      */
     template<typename T, typename... Args>
     T& addComponent(EntityID entityID, Args&&... args) {
+        registerComponent<T>();
         auto it = m_entityLocations.find(entityID);
         if (it == m_entityLocations.end()) {
             // Entity doesn't exist - create it with just this component
@@ -315,9 +340,10 @@ public:
             return;
         }
         
-        EntityLocation& loc = it->second;
-        loc.archetypeData->removeEntity(entityID);
+        const EntityLocation loc = it->second;
         m_entityLocations.erase(it);
+        removeAtAndRepair(loc.archetypeData, loc.chunkIndex, loc.indexInChunk);
+        cleanupEmptyArchetypes();
     }
 
     /**
@@ -404,6 +430,7 @@ private:
      */
     template<typename T, typename... Args>
     T& createEntityWithComponent(EntityID entityID, Args&&... args) {
+        registerComponent<T>();
         Archetype::ComponentTypeList componentTypes = { getComponentTypeID<T>() };
         Archetype archetype(componentTypes);
         
@@ -445,8 +472,8 @@ private:
         T* newComp = newArchetypeData->getChunks()[newChunkIndex].template getComponent<T>(newIndexInChunk);
         new (newComp) T(std::forward<Args>(args)...);
         
-        // Remove from old location
-        loc.archetypeData->getChunks()[loc.chunkIndex].removeAt(loc.indexInChunk);
+        // Remove from old location (repairs the swapped-in entity's index)
+        removeAtAndRepair(loc.archetypeData, loc.chunkIndex, loc.indexInChunk);
         
         // Update entity location
         m_entityLocations[entityID] = EntityLocation{
@@ -475,8 +502,9 @@ private:
         
         // If no components left, just remove the entity
         if (newComponentTypes.empty()) {
-            loc.archetypeData->getChunks()[loc.chunkIndex].removeAt(loc.indexInChunk);
+            const EntityLocation oldLoc = loc;
             m_entityLocations.erase(it);
+            removeAtAndRepair(oldLoc.archetypeData, oldLoc.chunkIndex, oldLoc.indexInChunk);
             cleanupEmptyArchetypes();
             return;
         }
@@ -489,8 +517,8 @@ private:
         copyComponentsToNewLocation(entityID, loc, newArchetypeData, newChunkIndex, newIndexInChunk,
                                     getComponentTypeID<T>());
         
-        // Remove from old location
-        loc.archetypeData->getChunks()[loc.chunkIndex].removeAt(loc.indexInChunk);
+        // Remove from old location (repairs the swapped-in entity's index)
+        removeAtAndRepair(loc.archetypeData, loc.chunkIndex, loc.indexInChunk);
         
         // Update entity location
         m_entityLocations[entityID] = EntityLocation{
@@ -501,6 +529,28 @@ private:
         
         // Clean up empty archetypes
         cleanupEmptyArchetypes();
+    }
+
+    /**
+     * Swap-remove the entity at (chunkIndex, indexInChunk) from its chunk and
+     * repair the location of whichever entity the chunk moved into that slot.
+     *
+     * Chunk::removeAt() keeps storage dense by memcpy'ing the LAST entity into
+     * the freed slot. Without this repair, that entity keeps pointing at its old
+     * index, so later lookups read uninitialized component bytes (observed as a
+     * corrupt std::vector inside AnimatedCharacterComponent -> SIGSEGV).
+     */
+    void removeAtAndRepair(ArchetypeDataType* archetypeData, size_t chunkIndex,
+                           size_t indexInChunk) {
+        if (!archetypeData || chunkIndex >= archetypeData->getChunks().size()) return;
+        EntityID moved = archetypeData->getChunks()[chunkIndex].removeAt(indexInChunk);
+        if (moved == INVALID_ENTITY_ID) return;   // removed entity was last: nothing moved
+        auto mit = m_entityLocations.find(moved);
+        if (mit != m_entityLocations.end()) {
+            mit->second.archetypeData = archetypeData;
+            mit->second.chunkIndex = chunkIndex;
+            mit->second.indexInChunk = indexInChunk;
+        }
     }
 
     /**
@@ -601,22 +651,21 @@ private:
      * Clean up empty chunks and archetypes
      */
     void cleanupEmptyArchetypes() {
-        // Remove empty chunks
+        // Drop archetypes that no longer hold any entity. Individual empty
+        // chunks are deliberately KEPT: erasing one shifts the indices of every
+        // later chunk in that archetype, which would silently invalidate the
+        // chunkIndex stored in each EntityLocation. Empty chunks are reused by
+        // ArchetypeData::addEntity() (it takes the first non-full chunk).
         for (auto it = m_archetypes.begin(); it != m_archetypes.end(); ) {
-            auto& archetypeData = it->second;
-            auto& chunks = archetypeData.getChunks();
-            
-            chunks.erase(
-                std::remove_if(chunks.begin(), chunks.end(),
-                    [](const auto& chunk) { return chunk.size() == 0; }),
-                chunks.end()
-            );
-            
-            // Remove empty archetype
-            if (chunks.empty()) {
-                it = m_archetypes.erase(it);
-            } else {
+            const auto& chunks = it->second.getChunks();
+            bool anyEntity = false;
+            for (const auto& chunk : chunks) {
+                if (chunk.size() != 0) { anyEntity = true; break; }
+            }
+            if (anyEntity) {
                 ++it;
+            } else {
+                it = m_archetypes.erase(it);
             }
         }
     }

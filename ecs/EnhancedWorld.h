@@ -103,7 +103,7 @@ public:
         for (auto& system : m_systems) {
             auto* typedSystem = dynamic_cast<TypedSystemBase*>(system.get());
             if (typedSystem) {
-                typedSystem->setManagers(&m_entityManager, &m_componentManager);
+                typedSystem->setManagers(&m_entityManager, &m_componentManager, &m_archetypeManager);
             }
         }
         

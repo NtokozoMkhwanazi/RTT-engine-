@@ -25,7 +25,7 @@ physics, play-mode character with motion matching, follow camera, demo recorder,
 GPU profiler and GPS simulation) and runs its main loop.
 
 ---
-## 🆕 What's New
+## 
 
 - **Full test suite green** — the full suite passes (`make test`); the engine self-check gate runs the same suite before boot.
 - **Config-driven engine** — `engine_config.json` drives the character, NPC roster, terrain (chunk size, resolution, height scale, heightmap), terrain material layers, terrain splat PBR (POM / normals / tessellation), vegetation densities, physics, render settings, atmosphere and world objects. `config/world_objects.json` stays in sync with the `world_objects` section (enforced by a test).

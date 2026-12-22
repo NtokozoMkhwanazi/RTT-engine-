@@ -21,6 +21,10 @@ public:
         m_width = width;
         m_height = height;
 
+        // Empty VAO for the gl_VertexID fullscreen draws (see
+        // drawFullscreenTriangle): core-profile draws need a bound VAO.
+        if (!m_fullscreenVAO) glGenVertexArrays(1, &m_fullscreenVAO);
+
         // Create scene FBO (HDR color + depth)
         createFBO(m_sceneFBO, m_sceneColorTex, m_sceneDepthTex, width, height, GL_RGBA16F);
 
@@ -74,6 +78,7 @@ public:
         del(m_blurFBO[0], m_blurTex[0], dummy);
         del(m_blurFBO[1], m_blurTex[1], dummy);
         del(m_lumFBO, m_lumTex, dummy);
+        if (m_fullscreenVAO) { glDeleteVertexArrays(1, &m_fullscreenVAO); m_fullscreenVAO = 0; }
         m_initialized = false;
     }
 
@@ -216,6 +221,7 @@ private:
     GLuint m_blurFBO[2] = {0, 0};
     GLuint m_blurTex[2] = {0, 0};
     GLuint dummy = 0;  // for the del lambda
+    GLuint m_fullscreenVAO = 0;  // empty VAO for gl_VertexID fullscreen draws
 
     // Auto-exposure (log-average luminance via mipmap reduction)
     GLuint m_lumFBO = 0;
@@ -265,7 +271,16 @@ private:
     }
 
     void drawFullscreenTriangle() {
-        // Single triangle, no VAO needed — vertex shader uses gl_VertexID
+        // Single triangle, no vertex attributes — the vertex shader builds the
+        // quad from gl_VertexID. A VAO is still REQUIRED: in a core profile
+        // glDrawArrays with VAO 0 raises GL_INVALID_OPERATION (the 0x502 that
+        // every luminance/bright/blur/composite draw was generating). Bind an
+        // empty VAO for the draw and restore whatever was bound before so the
+        // caller's state is untouched.
+        GLint prevVAO = 0;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVAO);
+        glBindVertexArray(m_fullscreenVAO);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(static_cast<GLuint>(prevVAO));
     }
 };

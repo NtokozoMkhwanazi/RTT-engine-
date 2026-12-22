@@ -35,9 +35,22 @@ public:
     void drawAxes(float size = 1.0f);
     void drawPoint(const glm::vec3& position, const glm::vec3& color, float size = 5.0f);
     void drawLine(const glm::vec3& start, const glm::vec3& end, const glm::vec3& color);
+    // Thick beam line (4 offset edges) - visible even on drivers where
+    // glLineWidth is clamped to 1. Used for rays and key debug vectors.
+    void drawLineThick(const glm::vec3& start, const glm::vec3& end, const glm::vec3& color,
+                       float radius = 0.02f);
+    // Line plus 4-stroke arrowhead. Used for normals, impulses, buoyancy.
+    void drawArrow(const glm::vec3& start, const glm::vec3& end, const glm::vec3& color,
+                   float headSize = 0.15f);
 
     // forUI.txt Pillar 2: wireframe brush circle in the XZ plane.
     void drawCircleXZ(const glm::vec3& center, float radius, const glm::vec3& color);
+
+    // Wireframe sphere (3 great circles) and capsule (rings, side lines and
+    // end-cap arcs) so physics bounds match the real collider shape.
+    void drawSphereWire(const glm::vec3& center, float radius, const glm::vec3& color, int segments = 16);
+    void drawCapsuleWire(const glm::vec3& center, float radius, float segmentHeight,
+                         const glm::vec3& color, int segments = 16);
 
     // Settings
     void setViewMatrix(const glm::mat4& view) { m_viewMatrix = view; }

@@ -1,82 +1,92 @@
 #version 430 core
-// ============================================================================
-// terrain_splat.tesc — tessellation control shader for the heightfield splat
-// path. Paired with terrain_splat.tese + terrain_splat.vert + .frag.
-// ============================================================================
-// Operates on triangle patches (3 vertices = 1 terrain triangle). The control
-// points are the VS-displaced triangle corners; this shader only sets the
-// tessellation levels (distance-adaptive, camera-facing) and passes the corner
-// data through to the TES, which does the real subdivision + re-displacement.
-//
-// If the 4-stage program fails to link at runtime, terrain_splat.cpp falls
-// back to the plain VS+FS path (no tessellation, vertex displacement + POM
-// still apply), so this shader is strictly opt-in / safe to add.
-// ============================================================================
 layout(vertices = 3) out;
 
-// Per-vertex inputs from the vertex shader (locations match the VS outputs
-// exactly so the linker can pair them).
 layout(location=0) in vec3 vWorldPos[];
 layout(location=1) in vec3 vWorldNormal[];
 layout(location=2) in vec2 vWorldUV[];
 layout(location=3) in vec3 vViewDir[];
+layout(location=4) in float vSkirtDrop[];
+layout(location=5) in float vWorldCurvature[];
 
-// Per-vertex outputs to the tessellation evaluation shader. Only the corner
-// world positions are needed (the TES re-derives normal/UV/viewDir at the
-// subdivided density), but we forward everything for completeness/debugging.
 layout(location=0) out vec3 tcWorldPos[];
 layout(location=1) out vec3 tcWorldNormal[];
 layout(location=2) out vec2 tcWorldUV[];
 layout(location=3) out vec3 tcViewDir[];
+layout(location=4) out float tcSkirtDrop[];
+layout(location=5) out float tcWorldCurvature[];
 
-// Host uniforms (set by terrainSplatBind).
-uniform vec3 uViewPos;          // camera world position (for distance fade)
+uniform vec3 uViewPos;
 uniform mat4 uView;
 uniform mat4 uProjection;
-uniform float uTessFactorOuter; // max outer tessellation level (e.g. 4)
-uniform float uTessFactorInner; // max inner tessellation level
-uniform float uTessFadeDist;    // distance (metres) over which tess fades to 1
-uniform float uWaterLevel;          // sea level (forUI.txt: underwater patch clip)
+uniform float uTessFactorOuter; // e.g. 32.0
+uniform float uTessFactorInner; // e.g. 32.0
+uniform float uTessFadeDist;    // e.g. 60.0
+uniform float uWaterLevel;
 
 void main() {
-    // Pass through the control-point data unchanged.
-    tcWorldPos[gl_InvocationID]    = vWorldPos[gl_InvocationID];
-    tcWorldNormal[gl_InvocationID] = vWorldNormal[gl_InvocationID];
-    tcWorldUV[gl_InvocationID]     = vWorldUV[gl_InvocationID];
-    tcViewDir[gl_InvocationID]     = vViewDir[gl_InvocationID];
+    tcWorldPos[gl_InvocationID]       = vWorldPos[gl_InvocationID];
+    tcWorldNormal[gl_InvocationID]    = vWorldNormal[gl_InvocationID];
+    tcWorldUV[gl_InvocationID]        = vWorldUV[gl_InvocationID];
+    tcViewDir[gl_InvocationID]        = vViewDir[gl_InvocationID];
+    tcSkirtDrop[gl_InvocationID]      = vSkirtDrop[gl_InvocationID];
+    tcWorldCurvature[gl_InvocationID] = vWorldCurvature[gl_InvocationID];
 
-    // Set tessellation levels once (invocation 0). Distance-adaptive: closer
-    // triangles subdivide more, far ones collapse to ~1 (no subdivision).
     if (gl_InvocationID == 0) {
-        // Early patch clip: if all 3 corner vertices are deep below the water line
-        // (uWaterLevel - 2.0), collapse tessellation to 0.0 so the TES/fragment
-        // pipe never runs for the submerged patch — saving vertex processing.
-        float h0 = vWorldPos[0].y;
-        float h1 = vWorldPos[1].y;
-        float h2 = vWorldPos[2].y;
-        if (h0 < (uWaterLevel - 2.0) && h1 < (uWaterLevel - 2.0) && h2 < (uWaterLevel - 2.0)) {
-            // Underwater patch: collapse tessellation to the minimum (1.0).
-            // Per the OpenGL spec, tessellation levels are clamped to [1, max];
-            // setting 0.0 is undefined behavior (some drivers drop the patch,
-            // others treat it as 1) and previously let an invalid level leak
-            // into the TES. Clamp explicitly so the spec-violation is gone.
-            // Full patch culling (skipping TES/FS for submerged terrain) is
-            // better done via gl_ClipDistance — deferred to the deferred pass.
+        // 1. Back-face culling (keep generous margin for displaced cliff peaks)
+        vec3 edge1 = vWorldPos[1] - vWorldPos[0];
+        vec3 edge2 = vWorldPos[2] - vWorldPos[0];
+        vec3 patchNormal = normalize(cross(edge1, edge2));
+        vec3 patchCenter = (vWorldPos[0] + vWorldPos[1] + vWorldPos[2]) / 3.0;
+        vec3 viewDir = normalize(uViewPos - patchCenter);
+        if (dot(patchNormal, viewDir) < -0.35) {
             gl_TessLevelOuter[0] = 1.0;
             gl_TessLevelOuter[1] = 1.0;
             gl_TessLevelOuter[2] = 1.0;
             gl_TessLevelInner[0] = 1.0;
-        } else {
-            // Distance-adaptive: closer triangles subdivide more, far ones collapse to ~1.
-            vec3 center = (vWorldPos[0] + vWorldPos[1] + vWorldPos[2]) / 3.0;
-            float dist  = distance(uViewPos, center);
-            float f     = 1.0 - smoothstep(0.0, uTessFadeDist, dist);
-            float tess  = max(1.0, mix(2.0, uTessFactorOuter, f));
-
-            gl_TessLevelOuter[0] = tess;
-            gl_TessLevelOuter[1] = tess;
-            gl_TessLevelOuter[2] = tess;
-            gl_TessLevelInner[0] = max(1.0, mix(1.0, uTessFactorInner, f));
+            return;
         }
+
+        // 2. Underwater patch collapse
+        if (vWorldPos[0].y < (uWaterLevel - 2.0) &&
+            vWorldPos[1].y < (uWaterLevel - 2.0) &&
+            vWorldPos[2].y < (uWaterLevel - 2.0)) {
+            gl_TessLevelOuter[0] = 1.0;
+            gl_TessLevelOuter[1] = 1.0;
+            gl_TessLevelOuter[2] = 1.0;
+            gl_TessLevelInner[0] = 1.0;
+            return;
+        }
+
+        // 3. Screen-space projected edge-length tessellation
+        // Note: In OpenGL triangles, Outer[0] is opposite vertex 0 (edge 1-2),
+        // Outer[1] is opposite vertex 1 (edge 2-0), Outer[2] is opposite vertex 2 (edge 0-1).
+        vec3 v0 = (uView * vec4(vWorldPos[0], 1.0)).xyz;
+        vec3 v1 = (uView * vec4(vWorldPos[1], 1.0)).xyz;
+        vec3 v2 = (uView * vec4(vWorldPos[2], 1.0)).xyz;
+
+        float fy = uProjection[1][1];
+        float viewportHeight = 1080.0;
+        float projScale = fy * (viewportHeight * 0.5);
+
+        float dist12 = max(length((v1 + v2) * 0.5), 0.5);
+        float dist20 = max(length((v2 + v0) * 0.5), 0.5);
+        float dist01 = max(length((v0 + v1) * 0.5), 0.5);
+
+        float pxEdge12 = (distance(v1, v2) * projScale) / dist12;
+        float pxEdge20 = (distance(v2, v0) * projScale) / dist20;
+        float pxEdge01 = (distance(v0, v1) * projScale) / dist01;
+
+        float maxOuter = max(uTessFactorOuter, 1.0);
+        float maxInner = max(uTessFactorInner, 1.0);
+        float pixelsPerTri = 8.0; // Target ~8 pixels per subdivided triangle edge
+
+        float t0 = clamp(pxEdge12 / pixelsPerTri, 1.0, maxOuter);
+        float t1 = clamp(pxEdge20 / pixelsPerTri, 1.0, maxOuter);
+        float t2 = clamp(pxEdge01 / pixelsPerTri, 1.0, maxOuter);
+
+        gl_TessLevelOuter[0] = t0;
+        gl_TessLevelOuter[1] = t1;
+        gl_TessLevelOuter[2] = t2;
+        gl_TessLevelInner[0] = clamp((t0 + t1 + t2) / 3.0, 1.0, maxInner);
     }
 }

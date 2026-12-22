@@ -1,6 +1,7 @@
 #include "DebugRenderer.h"
 #include <iostream>
 #include <cmath>
+#include <algorithm>
 
 // ============================================================================
 // Shader Sources
@@ -287,6 +288,40 @@ void DebugRenderer::drawLine(const glm::vec3& start, const glm::vec3& end, const
     m_vertices.push_back({end, color});
 }
 
+void DebugRenderer::drawLineThick(const glm::vec3& start, const glm::vec3& end, const glm::vec3& color, float radius) {
+    if (!m_inFrame) return;
+    glm::vec3 d = end - start;
+    const float len = glm::length(d);
+    if (len < 1e-6f) return;
+    d /= len;
+    const glm::vec3 ref = (std::abs(d.y) < 0.9f) ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+    const glm::vec3 u = glm::normalize(glm::cross(d, ref)) * radius;
+    const glm::vec3 v = glm::normalize(glm::cross(d, u)) * radius;
+    drawLine(start, end, color);
+    drawLine(start + u, end + u, color);
+    drawLine(start - u, end - u, color);
+    drawLine(start + v, end + v, color);
+    drawLine(start - v, end - v, color);
+}
+
+void DebugRenderer::drawArrow(const glm::vec3& start, const glm::vec3& end, const glm::vec3& color, float headSize) {
+    if (!m_inFrame) return;
+    drawLine(start, end, color);
+    glm::vec3 d = end - start;
+    const float len = glm::length(d);
+    if (len < 1e-5f) return;
+    d /= len;
+    const float hs = std::min(headSize, len * 0.45f);
+    const glm::vec3 ref = (std::abs(d.y) < 0.9f) ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+    const glm::vec3 u = glm::normalize(glm::cross(d, ref)) * hs * 0.5f;
+    const glm::vec3 v = glm::normalize(glm::cross(d, u)) * hs * 0.5f;
+    const glm::vec3 base = end - d * hs;
+    drawLine(end, base + u, color);
+    drawLine(end, base - u, color);
+    drawLine(end, base + v, color);
+    drawLine(end, base - v, color);
+}
+
 void DebugRenderer::drawCircleXZ(const glm::vec3& center, float radius, const glm::vec3& color) {
     if (!m_inFrame) return;
     const int segments = 32;
@@ -298,5 +333,67 @@ void DebugRenderer::drawCircleXZ(const glm::vec3& center, float radius, const gl
         glm::vec3 p1(center.x + radius * cosf(a1), center.y, center.z + radius * sinf(a1));
         m_vertices.push_back({p0, color});
         m_vertices.push_back({p1, color});
+    }
+}
+
+void DebugRenderer::drawSphereWire(const glm::vec3& center, float radius, const glm::vec3& color, int segments) {
+    if (!m_inFrame || radius <= 1e-5f) return;
+    if (segments < 6) segments = 6;
+    const float step = (2.0f * glm::pi<float>()) / static_cast<float>(segments);
+    for (int i = 0; i < segments; ++i) {
+        const float a0 = step * static_cast<float>(i);
+        const float a1 = step * static_cast<float>(i + 1);
+        const float c0 = cosf(a0), s0 = sinf(a0);
+        const float c1 = cosf(a1), s1 = sinf(a1);
+        // XY circle, XZ circle, YZ circle.
+        m_vertices.push_back({{center.x + radius * c0, center.y + radius * s0, center.z}, color});
+        m_vertices.push_back({{center.x + radius * c1, center.y + radius * s1, center.z}, color});
+        m_vertices.push_back({{center.x + radius * c0, center.y, center.z + radius * s0}, color});
+        m_vertices.push_back({{center.x + radius * c1, center.y, center.z + radius * s1}, color});
+        m_vertices.push_back({{center.x, center.y + radius * c0, center.z + radius * s0}, color});
+        m_vertices.push_back({{center.x, center.y + radius * c1, center.z + radius * s1}, color});
+    }
+}
+
+void DebugRenderer::drawCapsuleWire(const glm::vec3& center, float radius, float segmentHeight,
+                                    const glm::vec3& color, int segments) {
+    if (!m_inFrame || radius <= 1e-5f) return;
+    if (segments < 6) segments = 6;
+    const float half = (segmentHeight > 0.0f ? segmentHeight : 0.0f) * 0.5f;
+    const glm::vec3 top(center.x, center.y + half, center.z);
+    const glm::vec3 bot(center.x, center.y - half, center.z);
+    const float step = (2.0f * glm::pi<float>()) / static_cast<float>(segments);
+    for (int i = 0; i < segments; ++i) {
+        const float a0 = step * static_cast<float>(i);
+        const float a1 = step * static_cast<float>(i + 1);
+        const float c0 = cosf(a0), s0 = sinf(a0);
+        const float c1 = cosf(a1), s1 = sinf(a1);
+        // End rings.
+        m_vertices.push_back({{top.x + radius * c0, top.y, top.z + radius * s0}, color});
+        m_vertices.push_back({{top.x + radius * c1, top.y, top.z + radius * s1}, color});
+        m_vertices.push_back({{bot.x + radius * c0, bot.y, bot.z + radius * s0}, color});
+        m_vertices.push_back({{bot.x + radius * c1, bot.y, bot.z + radius * s1}, color});
+        // Vertical side lines.
+        m_vertices.push_back({{center.x + radius * c0, bot.y, center.z + radius * s0}, color});
+        m_vertices.push_back({{center.x + radius * c0, top.y, center.z + radius * s0}, color});
+    }
+    // Hemispherical end caps in the XY and YZ planes (semicircles 0..PI).
+    const int arcSegs = (segments + 1) / 2;
+    const float arcStep = glm::pi<float>() / static_cast<float>(arcSegs);
+    for (int i = 0; i < arcSegs; ++i) {
+        const float a0 = arcStep * static_cast<float>(i);
+        const float a1 = arcStep * static_cast<float>(i + 1);
+        const float c0 = cosf(a0), s0 = sinf(a0);
+        const float c1 = cosf(a1), s1 = sinf(a1);
+        // XY plane: top dome bulges up, bottom dome bulges down.
+        m_vertices.push_back({{top.x + radius * c0, top.y + radius * s0, top.z}, color});
+        m_vertices.push_back({{top.x + radius * c1, top.y + radius * s1, top.z}, color});
+        m_vertices.push_back({{bot.x + radius * c0, bot.y - radius * s0, bot.z}, color});
+        m_vertices.push_back({{bot.x + radius * c1, bot.y - radius * s1, bot.z}, color});
+        // YZ plane.
+        m_vertices.push_back({{top.x, top.y + radius * s0, top.z + radius * c0}, color});
+        m_vertices.push_back({{top.x, top.y + radius * s1, top.z + radius * c1}, color});
+        m_vertices.push_back({{bot.x, bot.y - radius * s0, bot.z + radius * c0}, color});
+        m_vertices.push_back({{bot.x, bot.y - radius * s1, bot.z + radius * c1}, color});
     }
 }

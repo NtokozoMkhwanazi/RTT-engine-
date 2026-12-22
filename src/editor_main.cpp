@@ -6,7 +6,7 @@
 // The original body of this file was lost to a bad automated overwrite. This
 // version was reconstructed from the surviving 2026-11-01 release binary
 // (bin/release/editor_app, not stripped), whose main() still records the exact
-// call sequence the editor booted with:
+// call sequence the editor boots with:
 //
 //   signal(SIGSEGV/SIGABRT/SIGFPE) -> crash.log
 //   RHI::graphicsApiConfigPath() -> graphics_api.cfg -> RHI::parseGraphicsApi
@@ -35,6 +35,7 @@
 #include <csignal>
 #include <execinfo.h>
 #include <cxxabi.h>
+#include <unistd.h>   // execvp (Restart button re-exec)
 
 #include <glm/glm.hpp>
 
@@ -49,19 +50,21 @@
 #include "editor/fa_imgui.h"
 #include "editor/ui_config.h"
 #include "editor/ui.h"
-#include "editor/PlayModeController.h"
-#include "editor/render_pipeline.h"
 #include "editor/scene_manager.h"
-#include "editor/profiler.h"        // PROFILE_CPU_SCOPE
 
-#include <imgui.h>
-#include "imgui_impl_glfw.h"
-#include "imgui_impl_opengl3.h"
+// ============================================================================
+// Forward declarations for simple game module
+// ============================================================================
+
+extern void simple_game_init(const std::string& scenePath, const std::string& gamePath);
+extern void simple_game_tick(float dt);
+extern void simple_game_shutdown();
 
 // ============================================================================
 // Crash handler (demangled backtrace -> crash.log), same contract as the
 // engine entry point (test.cpp) so both apps dump readable crashes.
 // ============================================================================
+
 static void crashHandler(int signal) {
     FILE* f = fopen("crash.log", "w");
     if (f) {
@@ -104,12 +107,12 @@ static void crashHandler(int signal) {
 
 // ============================================================================
 // Shared editor UI frame (menu bar + toolbar + panels + viewport + status bar)
-//
 // Owns no Begin/End of its own: every panel renderer below balances its own
 // ImGui window, which is what keeps the "Missing end()" IM_ASSERT from firing.
 // Passed as the EditorApplication UI frame hook, so it runs after the scene has
 // been rendered into the viewport FBO and before the buffer swap.
 // ============================================================================
+
 static void RenderSharedEditorUI(Editor::Editor& editor,
                                  Editor::PlayModeController* play,
                                  const char* camMode,
@@ -148,6 +151,7 @@ static void RenderSharedEditorUI(Editor::Editor& editor,
 // ============================================================================
 // main
 // ============================================================================
+
 int main(int argc, char** argv) {
     signal(SIGSEGV, crashHandler);
     signal(SIGABRT, crashHandler);
@@ -172,10 +176,19 @@ int main(int argc, char** argv) {
     }
 
     bool noVsync = false;
+    bool playOnStart = false;
+    std::string scenePath;
+    std::string gamePath;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--no-vsync") {
             noVsync = true;
+        } else if (a == "--scene" && i + 1 < argc) {
+            scenePath = argv[++i];
+        } else if (a == "--game" && i + 1 < argc) {
+            gamePath = argv[++i];
+        } else if (a == "--play") {
+            playOnStart = true;
         } else if (a == "--graphics" && i + 1 < argc) {
             RHI::GraphicsAPI parsed = api;
             if (RHI::parseGraphicsApi(argv[++i], parsed)) api = parsed;
@@ -186,9 +199,9 @@ int main(int argc, char** argv) {
 
 #if !defined(RTT_EDITOR_VULKAN_SWAPCHAIN)
     if (api == RHI::GraphicsAPI::Vulkan) {
-        std::cerr << "[EditorMain] The Vulkan editor path (swapchain scene + "
-                     "BuildVulkanScene) is not part of this restored entry "
-                     "point - falling back to OpenGL.\n";
+        std::cerr << "[EditorMain] The Vulkan editor path (swapchain scene + \
+                     BuildVulkanScene) is not part of this restored entry \
+                     point - falling back to OpenGL.\n";
         api = RHI::GraphicsAPI::OpenGL;
     }
 #endif
@@ -241,6 +254,11 @@ int main(int argc, char** argv) {
     g_editor.uiState.showOutliner = outlinerVisible;
     g_editor.uiState.showDetails  = detailsVisible;
 
+    // Auto-enter play mode if --play flag is set
+    if (playOnStart) {
+        g_editor.setPlaying(true);
+    }
+
     EditorTheme::SetThemeMode(EditorTheme::ThemeMode::Dark);
     EditorTheme::ApplyTheme();
     EditorTheme::SetUIScale(1.0f);
@@ -268,6 +286,11 @@ int main(int argc, char** argv) {
     int lastWindowW = winW;
     int lastWindowH = winH;
 
+    // ---- Initialize simple game module if scene/game paths provided --------
+    if (!scenePath.empty()) {
+        simple_game_init(scenePath, gamePath);
+    }
+
     app.setUiFrameHook([&](float /*dt*/) {
         PROFILE_CPU_SCOPE("Frame.UI");
 
@@ -288,13 +311,16 @@ int main(int argc, char** argv) {
                              io, app.lastProjectionMatrix(), app.lastViewMatrix(),
                              &cameraPos, &cameraTarget, /*swapchainBacked=*/false);
 
+        // Run simple game tick (pickup processing, HUD rendering)
+        simple_game_tick(1.0f / 60.0f);
+
         imguiCtx.endFrame();
         glfwSwapBuffers(window);
     });
 
     app.run();
 
-    // ---- Teardown (deterministic order: GL resources before the context) ---
+    // ---- Teardown (deterministic order: GL resources before the context) ----
     app.setUiFrameHook(nullptr);
     app.shutdown();
     CleanupEditor();
@@ -302,6 +328,15 @@ int main(int argc, char** argv) {
     imguiCtx.shutdown();
     if (rhi) rhi->shutdown();
     rhi.reset();
+
+    // Restart button: a clean process re-exec with the original command line,
+    // after every subsystem above is shut down. execvp only returns on failure.
+    if (g_editor.wantRestart()) {
+        std::cout << "[EditorMain] Restart requested - re-executing process.\n";
+        execvp(argv[0], argv);
+        std::perror("[EditorMain] Restart execvp failed");
+        return 1;
+    }
 
     std::cout << "[EditorMain] Shutdown complete.\n";
     return 0;

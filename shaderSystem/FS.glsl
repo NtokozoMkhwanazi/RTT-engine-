@@ -8,6 +8,7 @@ in vec3 vTangent;
 in vec3 vBitangent;
 in float DebugInfo;
 in vec4 InstanceColor;
+in float vLocalY;
 
 uniform sampler2D texture_diffuse1;
 uniform sampler2D texture_normal1;       // flat (0.5,0.5,1.0) default -> no perturbation
@@ -25,6 +26,8 @@ uniform float uAmbient = 0.2f;
 // rocks / characters / UI geometry render exactly as before. >0 is set per
 // leafy-plant model by SimpleWorldRenderer (tied to the wind-strength flag).
 uniform float uSubsurface = 0.0f;
+uniform int uDisableInstancing = 0;
+uniform vec3 uGroundRootColor = vec3(0.22, 0.28, 0.14);
 uniform vec3 uSubsurfaceColor = vec3(0.40, 0.24, 0.12);  // warm leaf transmission
 uniform float uSubsurfacePower = 2.0f;
 
@@ -48,7 +51,11 @@ void main()
     vec3 viewDir  = normalize(viewPos - FragPos);
     float diff = max(dot(norm, lightDir), 0.0);
 
-    vec3 texColor = texture(texture_diffuse1, TexCoords).rgb;
+    vec4 diffSample = texture(texture_diffuse1, TexCoords);
+    if (uSubsurface > 0.0 && diffSample.a < 0.35) {
+        discard; // Crisp leaf/grass edges without sorting artifacts
+    }
+    vec3 texColor = diffSample.rgb;
     if (texColor.r < 0.01 && texColor.g < 0.01 && texColor.b < 0.01) {
         texColor = vec3(0.8, 0.6, 0.4);
     }
@@ -57,7 +64,19 @@ void main()
     // is disabled (characters) or when no tint is set.
     texColor *= InstanceColor.rgb;
 
+    // Root Ground-Color Bleeding (foliage only, gated by uSubsurface > 0):
+    if (uSubsurface > 0.0) {
+        float rootBlend = 1.0 - smoothstep(0.0, 0.28, vLocalY);
+        texColor = mix(texColor, texColor * uGroundRootColor * 2.2, rootBlend * 0.65);
+    }
+
     vec3 litColor = (diff + uAmbient) * texColor;
+
+    // Contact Grounding AO (instanced world objects):
+    if (uDisableInstancing == 0) {
+        float groundAO = mix(0.42, 1.0, smoothstep(0.0, 0.35, vLocalY));
+        litColor *= groundAO;
+    }
 
     // Ambient occlusion (white/1.0 default when no map -> no change) darkens
     // crevices, and a tight roughness-driven Blinn-Phong specular catches the

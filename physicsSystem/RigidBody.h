@@ -23,6 +23,8 @@ enum CollisionLayer {
 };
 
 struct RigidBody {
+    // Stable identity for handle validation across swap-remove compaction.
+    uint64_t id {0};
     glm::vec3 tempPosition;
     glm::vec3 position {0.0f};
     glm::vec3 prevPosition {0.0f};
@@ -43,6 +45,7 @@ struct RigidBody {
 
     float mass {1.0f};
     bool isStatic {false};
+    bool useGravity {true};   // ECS RigidBodyComponent::useGravity is mirrored here
     ColliderType colliderType {ColliderType::BOX};
     float restitution {0.0f};
     float friction {0.0f};
@@ -208,7 +211,8 @@ struct RigidBody {
         }
 
         // Moment of inertia for sphere: (2/5) * m * r^2
-        float radius = scale.x; // Assume uniform scale for spheres
+        // RigidBody::scale stores the full diameter (matching AABB/floor).
+        float radius = scale.x * 0.5f;
         float inertia = (2.0f/5.0f) * mass * radius * radius;
 
         // Create diagonal matrix
@@ -227,7 +231,8 @@ struct RigidBody {
         }
 
         // Approximate capsule as cylinder + 2 hemispheres
-        float radius = scale.x; // Assume uniform x/z scale for radius
+        // RigidBody::scale stores diameter in x/z and full height in y.
+        float radius = scale.x * 0.5f;
         float height = scale.y; // Height of cylindrical part
 
         // Moment of inertia for cylinder about central axis (Y)

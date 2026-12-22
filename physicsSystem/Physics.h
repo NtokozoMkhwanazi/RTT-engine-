@@ -8,6 +8,9 @@
 #include <vector>
 #include <memory>
 #include <unordered_map>
+#include <functional>
+#include <string>
+#include <cstdint>
 #include <glm/glm.hpp>
 
 static constexpr float PENETRATION_SLOP = 0.001f;
@@ -15,9 +18,11 @@ static constexpr int POSITION_CORRECTION_PASSES = 6;
 static constexpr float DEFAULT_FRICTION = 0.5f;
 static constexpr float MAX_SUBSTEP_DT = 0.016f; // ~60Hz
 
-// Body handle - index into contiguous body array (avoids shared_ptr overhead)
+// Body handle - index into contiguous body array plus a stable id so the
+// handle stays valid after removeBody() swap-removes another body.
 struct BodyHandle {
     int index = -1;
+    uint64_t id = 0;
     bool isValid() const { return index >= 0; }
 };
 
@@ -42,13 +47,13 @@ struct Capsule {
 
 // Fluid simulation properties
 struct FluidVolume {
-    glm::vec3 minBounds;
-    glm::vec3 maxBounds;
-    glm::vec3 flowDirection;
-    float density; // Density of the fluid
-    float viscosity; // Viscosity of the fluid
-    float dragCoefficient; // Drag coefficient for objects in fluid
-    float buoyancyFactor; // Factor affecting buoyancy force
+    glm::vec3 minBounds{-50.0f, -5.0f, -50.0f};
+    glm::vec3 maxBounds{50.0f, 5.0f, 50.0f};
+    glm::vec3 flowDirection{0.0f};
+    float density{1.0f};          // Density of the fluid (relative to water)
+    float viscosity{1.0f};        // Current speed along flowDirection (m/s)
+    float dragCoefficient{0.5f};  // Drag coefficient for objects in fluid
+    float buoyancyFactor{1.0f};   // Factor affecting buoyancy force
 };
 
 struct FootLock {
@@ -65,6 +70,99 @@ struct CollisionResult {
     glm::vec3 contactPoint = glm::vec3(0.0f);
 };
 
+// ---- Physics visual debug profiler records (filled every step) ----
+// One record per body/body contact. Used by the viewport debug overlay to
+// show contact points, penetration depth, impact/bounce speed and solver
+// impulse. Purely diagnostic; the simulation does not read it back.
+struct ContactDebugInfo {
+    int a = -1, b = -1;
+    uint64_t aId = 0, bId = 0;
+    glm::vec3 point{0.0f};
+    glm::vec3 normal{0.0f, 1.0f, 0.0f};
+    float penetration = 0.0f;
+    float normalImpulse = 0.0f;
+    float impactSpeed = 0.0f;   // relative speed into the surface (m/s)
+    float bounceSpeed = 0.0f;   // separating speed after the response (m/s)
+    float restitution = 0.0f;
+    float bias = 0.0f;          // PGS penetration bias velocity
+    int iterations = 0;         // solver passes used for this contact
+};
+
+// One record per dynamic body: distance to the effective ground (floor or
+// terrain) plus any impact/bounce seen during the step.
+struct GroundDebugInfo {
+    int body = -1;
+    uint64_t bodyId = 0;
+    glm::vec3 point{0.0f};      // ground point below the body
+    float bottomY = 0.0f;       // body bottom Y
+    float groundY = 0.0f;       // effective ground Y
+    float penetration = 0.0f;   // > 0 when the body is inside the ground
+    float clearance = 0.0f;     // > 0 when the body is above the ground
+    float impactSpeed = 0.0f;
+    float bounceSpeed = 0.0f;
+    bool terrain = false;       // terrain heightfield (not the flat floor)
+    bool touched = false;       // contact happened during this step
+};
+
+// Per-body fluid interaction record (submerged fraction + forces).
+struct FluidDebugInfo {
+    int body = -1;
+    uint64_t bodyId = 0;
+    float submerged = 0.0f;     // 0..1 fraction of the body AABB in fluid
+    glm::vec3 buoyancy{0.0f};
+    glm::vec3 drag{0.0f};
+    glm::vec3 currentVel{0.0f};
+    int volumeIndex = -1;
+};
+
+// ---- Physics self-diagnostics (artist-facing warnings and errors) ----
+// The world checks its own state every step (bad transforms, deep
+// penetration, tunneling, solver convergence, step budget) and records an
+// issue for each problem. Artists read these in the Physics panel and see
+// markers in the viewport; nothing here changes the simulation.
+enum class PhysicsIssueSeverity { Info = 0, Warning = 1, Error = 2 };
+
+struct PhysicsIssue {
+    PhysicsIssueSeverity severity = PhysicsIssueSeverity::Info;
+    std::string code;          // stable id, e.g. "TUNNELED", "DEEP_PENETRATION"
+    std::string message;       // plain description for the artist
+    int body = -1;             // body index this step (-1 if world-level)
+    uint64_t bodyId = 0;
+    uint64_t otherId = 0;      // second body for contact issues (0 if none)
+    glm::vec3 position{0.0f};  // world location of the problem
+    float value = 0.0f;        // measured value (depth, speed, ms ...)
+    float limit = 0.0f;        // threshold that was exceeded
+    uint64_t stepIndex = 0;    // physics step that produced the issue
+};
+
+// Movement record for one fast body in one substep. Used by the viewport
+// overlay to draw the travel path and show whether it tunneled.
+struct TunnelingDebugInfo {
+    int body = -1;
+    uint64_t bodyId = 0;
+    uint64_t otherId = 0;
+    glm::vec3 from{0.0f};      // position at the start of the substep
+    glm::vec3 to{0.0f};        // position after integration (or after CCD)
+    float travel = 0.0f;       // distance moved in the substep (m)
+    float limit = 0.0f;        // fast-body threshold (m)
+    bool ccdEnabled = false;
+    bool crossed = false;      // travel path crossed a static collider
+};
+
+// Tuning for the built-in checks. Defaults are safe for a 1 m world scale.
+struct PhysicsDiagnosticsConfig {
+    bool enabled = true;
+    float warningPenetration = 0.05f;      // m
+    float errorPenetration = 0.25f;        // m
+    float warningSpeed = 25.0f;            // m/s
+    float errorSpeed = 100.0f;             // m/s
+    float tunnelingFraction = 0.5f;        // travel > fraction * smallest extent
+    float solverResidualWarning = 0.5f;    // m/s closing speed left after PGS
+    float maxStepWarningMs = 4.0f;
+    float maxStepErrorMs = 8.0f;
+    int maxIssuesPerStep = 128;
+};
+
 // Physics world
 class PhysicsWorld {
 public:
@@ -74,16 +172,109 @@ public:
     // Floor / ground plane for collision
     Floor floor;
 
+    // Heightfield callback: terrain(x,z) -> ground Y (meters). Wired in
+    // WorldManager::initialize() from WorldManager::getHeightAt (terrain only).
+    // Do not wire it to a getter that queries PhysicsWorld, or it recurses.
+    // When null, the flat physics floor at floor.position.y is used.
+    std::function<float(float, float)> terrainHeightFn;
+
     glm::vec3 gravity = glm::vec3(0.0f, -9.82f, 0.0f);
 
     // --- Performance stats (for profiler UI) ---
-    float stepTimeMs = 0.0f;      // Last physics step duration (ms)
-    float avgStepTimeMs = 0.0f;   // Rolling average (ms)
-    int broadphasePairs = 0;      // Number of body-pair broadphase checks
-    int narrowphaseTests = 0;     // Number of narrowphase collision tests
-    int contactCount = 0;         // Active contact points this step
-    int solverIterationCount = 8; // Velocity + position solver iterations
+    float stepTimeMs = 0.0f;       // Last physics step duration (ms)
+    float avgStepTimeMs = 0.0f;    // Rolling average (ms)
+    float maxStepTimeMs = 0.0f;    // Worst step since reset
+    float integrateTimeMs = 0.0f;  // Last step: integration + ground snap (ms)
+    float floorTimeMs = 0.0f;      // Last step: floor/terrain contacts (ms)
+    float constraintTimeMs = 0.0f; // Last step: joints/constraints (ms)
+    float broadphaseTimeMs = 0.0f; // Last step: broadphase (ms)
+    float narrowphaseTimeMs = 0.0f;// Last step: narrowphase + contact response (ms)
+    float sleepTimeMs = 0.0f;      // Last step: islands + sleeping (ms)
+    int broadphasePairs = 0;       // Potential pairs tested this step
+    int narrowphaseTests = 0;      // Narrowphase collision tests this step
+    int contactCount = 0;          // Contact manifolds this step
+    int solverIterationCount = 8;  // Velocity + position solver iterations
     bool debugDrawEnabled = false; // Toggle debug wireframe rendering
+    bool enableCCD = true;         // Global CCD switch (body CCD must also be on)
+    int substepCount = 0;          // Adaptive substeps used this step
+    int activeBodyCount = 0;       // Awake dynamic bodies
+    int sleepingBodyCount = 0;     // Sleeping dynamic bodies
+    int dynamicBodyCount = 0;
+    int staticBodyCount = 0;
+    float maxBodySpeed = 0.0f;     // Fastest body speed this step (m/s)
+    float maxPenetration = 0.0f;   // Deepest contact penetration this step (m)
+    // ---- Visual debug profiler telemetry (read by the editor overlay/UI) ----
+    std::vector<ContactDebugInfo> debugContacts;
+    std::vector<GroundDebugInfo>  debugGround;
+    std::vector<FluidDebugInfo>   debugFluid;
+    int   solverIterationsExecuted = 0; // PGS passes run this step (0 = legacy)
+    int   solverContactsSolved = 0;     // contacts handled by PGS this step
+    float solverMaxImpulse = 0.0f;      // largest contact normal impulse
+    float solverTotalImpulse = 0.0f;    // sum of contact normal impulses
+    float solverMaxBias = 0.0f;         // largest penetration bias velocity
+    float solverResidual = 0.0f;        // max remaining closing speed after solve
+    float maxImpactSpeed = 0.0f;        // fastest impact into any contact/ground
+    float maxBounceSpeed = 0.0f;        // fastest bounce away from a contact
+    int   bounceEventCount = 0;         // contacts/ground hits with bounce > 0.05 m/s
+    uint64_t totalBodiesAdded = 0;
+    uint64_t totalBodiesRemoved = 0;
+
+    // ---- Self-diagnostics telemetry (filled every step) ----
+    PhysicsDiagnosticsConfig diagnostics;
+    std::vector<PhysicsIssue> debugIssues;      // issues found this step
+    std::vector<PhysicsIssue> issueLog;         // persistent issues (last 256, deduped)
+    std::vector<TunnelingDebugInfo> debugTunnels; // fast bodies that moved far this step
+    int issueWarningCount = 0;                  // this step
+    int issueErrorCount = 0;                    // this step
+    uint64_t diagnosticsTotalErrors = 0;        // since world creation/reset
+    uint64_t diagnosticsTotalWarnings = 0;
+    uint64_t issueLogVersion = 0;               // bumps when a new log entry is added
+    int layerFilteredPairs = 0;                 // pairs skipped by the layer matrix
+    int tunnelSuspectCount = 0;                 // bodies that moved > tunnelingFraction * min extent
+    int tunnelEventCount = 0;                   // non-CCD bodies that crossed a static collider
+    int ccdChecks = 0;                          // fast CCD bodies swept this step
+    int ccdEvents = 0;                          // CCD sweeps that stopped a crossing
+    int invalidBodyCount = 0;                   // NaN/Inf bodies this step
+    float maxTravelPerBody = 0.0f;              // largest substep travel (m)
+    uint64_t diagnosticsSteps = 0;              // increments every step()
+    void clearIssueLog() { issueLog.clear(); debugIssues.clear(); diagnosticsTotalErrors = 0; diagnosticsTotalWarnings = 0; }
+
+    // Rolling per-step history for plots and CSV export.
+    static constexpr int kProfileHistory = 180;
+    float histStepMs[kProfileHistory]{};
+    float histSolverMs[kProfileHistory]{};
+    float histBroadphaseMs[kProfileHistory]{};
+    float histNarrowphaseMs[kProfileHistory]{};
+    float histContacts[kProfileHistory]{};
+    float histPairs[kProfileHistory]{};
+    float histNarrowphase[kProfileHistory]{};
+    float histMaxPenetration[kProfileHistory]{};
+    float histMaxSpeed[kProfileHistory]{};
+    float histIssueCount[kProfileHistory]{};
+    int profileHistHead = 0;
+    int profileHistCount = 0;
+
+    struct BenchmarkResult {
+        int iterations = 0;
+        int bodyCount = 0;
+        float totalMs = 0.0f;
+        float avgStepMs = 0.0f;
+        float maxStepMs = 0.0f;
+        float avgBroadphaseMs = 0.0f;
+        float avgNarrowphaseMs = 0.0f;
+        float avgSolverMs = 0.0f;
+        int contactsLast = 0;
+        int pairsLast = 0;
+    };
+    // Runs a deterministic physics stress benchmark on a private copy of the
+    // current bodies (or a synthetic stack when the world is empty). Does not
+    // modify the live world.
+    BenchmarkResult runBenchmark(int iterations = 200) const;
+    // Write the rolling step history as CSV (for external reports).
+    int SaveProfileCSV(const std::string& path, int lastSamples = 180) const;
+    // Write a plain-text debug report: telemetry, thresholds, bodies and the
+    // warning/error log. Used for bug reports from artists.
+    int SaveDiagnosticsReport(const std::string& path, size_t maxIssues = 200) const;
 
     // verify.txt Module 2: symmetric layer collision matrix. collisionMask[a][b]
     // is true when a body on layer `a` is allowed to generate contacts with a
@@ -91,18 +282,41 @@ public:
     // build filtering rules (e.g. gameplay vs. level-structure volumes).
     bool collisionMask[32][32];
 
+    // Rigid body `layer` values are bitmasks (LAYER_STATIC = 1<<0,
+    // LAYER_DYNAMIC = 1<<1, ...). The matrix is indexed by bit position, so
+    // map a mask to its bit index before the lookup.
+    static int collisionLayerIndex(int layerMask) {
+        unsigned v = static_cast<unsigned>(layerMask);
+        if (v == 0u) return 0;
+        int idx = 0;
+        while ((v & 1u) == 0u && idx < 31) { v >>= 1; ++idx; }
+        return idx;
+    }
+
     // Returns true when bodies on layers a/b are allowed to collide.
+    // Accepts collision layer bitmasks (e.g. LAYER_STATIC / LAYER_DYNAMIC).
     bool shouldLayersCollide(int layerA, int layerB) const {
-        if (layerA < 0 || layerA >= 32 || layerB < 0 || layerB >= 32) return true; // safe default
-        return collisionMask[layerA][layerB];
+        return collisionMask[collisionLayerIndex(layerA)][collisionLayerIndex(layerB)];
+    }
+
+    // Height above the effective ground at (x,z). When a terrainHeightFn is set,
+    // returns max(flat-floor-y, terrainHeightFn(x,z)); otherwise returns flat-floor-y.
+    float getEffectiveGroundHeightAt(float x, float z) const {
+        float flatHeight = floor.position.y;
+        if (terrainHeightFn) {
+            float h = terrainHeightFn(x, z);
+            return h > flatHeight ? h : flatHeight;
+        }
+        return flatHeight;
     }
 
     // Set whether two layers collide. Symmetric — sets both [a][b] and [b][a].
+    // Accepts collision layer bitmasks (e.g. LAYER_STATIC / LAYER_DYNAMIC).
     void setCollisionMask(int layerA, int layerB, bool collide) {
-        if (layerA >= 0 && layerA < 32 && layerB >= 0 && layerB < 32) {
-            collisionMask[layerA][layerB] = collide;
-            collisionMask[layerB][layerA] = collide;
-        }
+        int a = collisionLayerIndex(layerA);
+        int b = collisionLayerIndex(layerB);
+        collisionMask[a][b] = collide;
+        collisionMask[b][a] = collide;
     }
 
     PhysicsWorld();
@@ -181,6 +395,9 @@ public:
                                const glm::vec3& contactPoint,
                                float subdt);
 
+    // Debug draw rendering - renders wireframe visualization when debugDrawEnabled is true
+    void renderDebugDraw() const;
+
     void step(float dt);
 
     // ---------------------------------------------------------------------
@@ -228,8 +445,15 @@ public:
     void setSleepThreshold(float vel, float angVel) { sleepVelocityThreshold = vel; sleepAngularVelocityThreshold = angVel; }
     void setSleepTimeThreshold(float time) { sleepTimeRequired = time; }
     void wakeAll();
+    size_t constraintCount() const { return constraints.size(); }
+    size_t hingeConstraintCount() const { return m_hingeJoints.size(); }
+    void resetProfileHistory() { profileHistHead = 0; profileHistCount = 0; maxStepTimeMs = 0.0f; }
 
 private:
+    // Unique id generator for BodyHandle validation.
+    uint64_t nextBodyId = 1;
+    int findBodyIndex(const BodyHandle& handle) const;
+
     // 3D Spatial Hash Grid for broadphase collision detection
     struct SpatialHashCell {
         std::vector<int> bodyIndices; // indices into bodies array
@@ -255,6 +479,12 @@ private:
     // of duplicate pairs every frame.
     static constexpr long long kMaxCellsPerBody = 512;
     std::vector<int> broadphaseLargeBodies;
+
+    // Adds a diagnostic issue to the step list + persistent log (deduped).
+    void pushIssue(PhysicsIssueSeverity severity, const std::string& code,
+                   const std::string& message, int body, uint64_t bodyId,
+                   const glm::vec3& position, float value, float limit,
+                   uint64_t otherId = 0);
 
     // Broadphase
     void getPotentialPairs(std::vector<std::pair<int,int>>& outPairs);

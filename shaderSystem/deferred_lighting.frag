@@ -96,9 +96,36 @@ vec3 fresnelSchlick(float cosTheta, vec3 F0) {
 }
 
 // ---- CSM Shadow Calculation ------------------------------------------------
+// Same kernel as terrain_splat.frag: 3x3 PCF, out-of-bounds rejection, slope-
+// scaled bias, and a smooth blend into the NEXT cascade at each split.
+float SampleCascadePCF(int cascadeIndex, float depth, vec2 baseUV) {
+    vec2 texelSize = 1.0 / vec2(textureSize(uShadowMapArray, 0).xy);
+    float shadow = 0.0;
+    for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+            float pcfDepth = texture(uShadowMapArray,
+                vec3(baseUV + vec2(x, y) * texelSize, float(cascadeIndex))).r;
+            shadow += depth > pcfDepth ? 1.0 : 0.0;
+        }
+    }
+    return shadow / 9.0;
+}
+
+float CascadeShadow(int cascadeIndex, vec3 fragPosWorld, vec3 N, float NdotL) {
+    vec4 ls = uLightSpaceMatrix[cascadeIndex] * vec4(fragPosWorld, 1.0);
+    vec3 pc = ls.xyz / ls.w;
+    pc = pc * 0.5 + 0.5;
+
+    if (pc.z > 1.0 || pc.z < 0.0 ||
+        pc.x < 0.0 || pc.x > 1.0 || pc.y < 0.0 || pc.y > 1.0) {
+        return 0.0;
+    }
+    float bias = max(0.0016 + 0.0022 * (1.0 - NdotL), 0.0006);
+    return SampleCascadePCF(cascadeIndex, pc.z - bias, pc.xy);
+}
+
 float ShadowCalculationCSM(vec3 fragPosWorld, vec3 N, vec3 L) {
-    vec4 fragPosView4 = uView * vec4(fragPosWorld, 1.0);
-    float fragDepth = -fragPosView4.z;
+    float fragDepth = -(uView * vec4(fragPosWorld, 1.0)).z;
 
     int cascadeIndex = 2;
     for (int i = 0; i < 3; ++i) {
@@ -108,26 +135,20 @@ float ShadowCalculationCSM(vec3 fragPosWorld, vec3 N, vec3 L) {
         }
     }
 
-    vec4 fragPosLightSpace = uLightSpaceMatrix[cascadeIndex] * vec4(fragPosWorld, 1.0);
-    vec3 projCoords = fragPosLightSpace.xyz / fragPosLightSpace.w;
-    projCoords = projCoords * 0.5 + 0.5;
+    float NdotL = max(dot(N, L), 0.0);
+    float shadow = CascadeShadow(cascadeIndex, fragPosWorld, N, NdotL);
 
-    if (projCoords.z > 1.0) return 0.0;
-
-    float currentDepth = projCoords.z;
-    float bias = max(0.005 * (1.0 - dot(N, L)), 0.001);
-
-    float shadow = 0.0;
-    vec2 texelSize = 1.0 / vec2(textureSize(uShadowMapArray, 0));
-    for (int x = -2; x <= 2; ++x) {
-        for (int y = -2; y <= 2; ++y) {
-            float pcfDepth = texture(uShadowMapArray,
-                vec3(projCoords.xy + vec2(x, y) * texelSize, float(cascadeIndex))).r;
-            shadow += currentDepth - bias > pcfDepth ? 1.0 : 0.0;
+    if (cascadeIndex < 2) {
+        float nearSplit = (cascadeIndex == 0) ? 0.0 : uCascadeSplits[cascadeIndex - 1];
+        float span      = max(uCascadeSplits[cascadeIndex] - nearSplit, 1e-3);
+        float blend     = smoothstep(uCascadeSplits[cascadeIndex] - span * 0.15,
+                                     uCascadeSplits[cascadeIndex], fragDepth);
+        if (blend > 0.0) {
+            float nextShadow = CascadeShadow(cascadeIndex + 1, fragPosWorld, N, NdotL);
+            shadow = mix(shadow, nextShadow, blend);
         }
     }
-    shadow /= 25.0;
-    return shadow;
+    return clamp(shadow, 0.0, 1.0);
 }
 
 void main() {
@@ -149,8 +170,15 @@ void main() {
         discard;
     }
 
-    // View direction (in view space, camera is at origin)
-    vec3 V = normalize(-fragPos);
+    // Convert the view-space G-Buffer position/normal back to world space.
+    // The light SSBO stores WORLD-space positions and the CSM matrices expect
+    // world space, so the old code (world lights vs view-space fragPos) mixed
+    // coordinate spaces: point/spot lights and every shadow lookup were wrong.
+    mat4 invView = inverse(uView);
+    fragPos = (invView * vec4(fragPos, 1.0)).xyz;
+    normal  = normalize(mat3(invView) * normal);
+
+    vec3 V = normalize(uCameraPos - fragPos);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
     // ---- Accumulate direct lighting from all lights ------------------------
@@ -184,16 +212,20 @@ void main() {
             float distance = length(lightVec);
             L = normalize(lightVec);
 
-            // Inverse-square attenuation with radius falloff
+            // Inverse-square attenuation. lightColor already carries intensity;
+            // the old code multiplied by intensity again (intensity squared).
             float attenuation = 1.0 / (distance * distance + 1.0);
-            attenuation *= lightIntensity;
             radiance = lightColor * attenuation;
 
-            // Spot light cone attenuation
+            // Spot light cone attenuation around the light's cone axis
+            // (`direction`), not its position (the old dot used position).
             if (lightType == 2u) {
-                float spotCos = dot(L, normalize(lights[i].position.xyz));
-                float spotAtt = smoothstep(0.9, 0.5, 1.0 - spotCos);
-                radiance *= spotAtt;
+                vec3 axis = normalize(lights[i].direction);
+                float spotCos = dot(-L, axis);
+                float outer = lights[i].outerCutOff;
+                float inner = lights[i].cutOff;
+                float spotAtt = clamp((spotCos - outer) / max(inner - outer, 1e-4), 0.0, 1.0);
+                radiance *= spotAtt * spotAtt;
             }
         }
 
@@ -239,7 +271,12 @@ void main() {
     vec3 skyLight = vec3(0.60, 0.52, 0.42) * meshShade * uSkyLightStrength;
     iblAmbient += skyLight;
 
-    vec3 ambient = fresnelSchlick(max(dot(normal, V), 0.0), F0) * iblAmbient * ao * ssao;
+    // Diffuse ambient must be albedo-weighted (the old form used only Fresnel,
+    // which ignored surface colour and made shaded meshes read grey). A small
+    // specular-ambient term keeps rough dielectric shading alive.
+    float occlusion = ao * ssao;
+    vec3 ambient = iblAmbient * albedo * occlusion
+                 + iblAmbient * F0 * 0.15 * occlusion;
     vec3 color = ambient + Lo + emissive;
 
     // ---- SSR Compositing ---------------------------------------------------

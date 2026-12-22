@@ -33,10 +33,15 @@
 
 layout(location = 0) in vec3 aPos;      // world XZ grid point (y unused)
 
-layout(location=0) out vec3  vWorldPos;     // displaced world position
-layout(location=1) out vec3  vWorldNormal;  // analytical, smooth geometric normal (world space)
-layout(location=2) out vec2  vWorldUV;      // worldXZ / uTexScale  (detail texture address)
-layout(location=3) out vec3  vViewDir;      // uViewPos - vWorldPos
+// Locations MUST match terrain_splat.tesc's `in` block (this VS feeds the
+// tessellation control stage when the 4-stage program links, otherwise the
+// fragment shader directly - hence the same contract as the tese outputs).
+layout(location=0) out vec3  vWorldPos;        // displaced world position
+layout(location=1) out vec3  vWorldNormal;     // analytical, smooth geometric normal (world space)
+layout(location=2) out vec2  vWorldUV;         // worldXZ / uTexScale (detail texture address)
+layout(location=3) out vec3  vViewDir;         // uViewPos - vWorldPos
+layout(location=4) out float vSkirtDrop;       // <0 on border skirts, 0 on the grid
+layout(location=5) out float vWorldCurvature;  // 0 without tessellation (no curvature estimate)
 
 uniform mat4 uView;
 uniform mat4 uProjection;
@@ -81,13 +86,18 @@ void main() {
     // loadHeightmap() lines 443-449). So sampleHeight() returns the final
     // world-Y directly; no extra scaling needed here. uHeightScale is used by
     // the fragment shader to NORMALIZE [0, heightScale] -> [0,1] for POM.
-    float h = sampleHeight(worldXZ);
+    // aPos.y carries the skirt offset (0 for the surface grid, negative for
+    // the duplicated border ring). Hanging the ring below the surface hides
+    // the crack between this chunk and a neighbour at a different LOD.
+    float h = sampleHeight(worldXZ) + aPos.y;
     vec3 worldPos = vec3(worldXZ.x, h, worldXZ.y);
 
-    vWorldPos    = worldPos;
-    vWorldNormal = terrainNormal(worldXZ);
-    vWorldUV     = worldXZ / max(uTexScale, 1e-4);
-    vViewDir     = uViewPos - worldPos;
+    vSkirtDrop      = aPos.y;
+    vWorldPos       = worldPos;
+    vWorldNormal    = terrainNormal(worldXZ);
+    vWorldUV        = worldXZ / max(uTexScale, 1e-4);
+    vViewDir        = uViewPos - worldPos;
+    vWorldCurvature = 0.0;   // the non-tessellated path has no curvature term
 
     gl_Position  = uProjection * uView * vec4(worldPos, 1.0);
 }

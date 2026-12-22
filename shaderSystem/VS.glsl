@@ -26,6 +26,7 @@ out vec3 vTangent;
 out vec3 vBitangent;
 out float DebugInfo;  // Debug output
 out vec4 InstanceColor;
+out float vLocalY;
 
 // Wind sway (per-plant animation). uWindStrength > 0 enables; characters and
 // other non-vegetation draws leave it at the default 0, so they never move.
@@ -125,6 +126,9 @@ void main()
     // Apply skinning to the local position (transforms to model space)
     vec4 skinnedPos = skin * localPos;
 
+    // Local height above the model's base (for root-locked wind bending + contact AO).
+    vLocalY = max(skinnedPos.y, 0.0);
+
     // Transform skinned position from model space to world space
     vec4 worldPos = mdl * skinnedPos;
 
@@ -138,11 +142,14 @@ void main()
     // the world XZ so neighboring plants sway out of step. Only runs when
     // uWindStrength > 0 (world-vegetation draws); rocks/trees set 0.
     if (uWindStrength > 0.0) {
-        float localH = max(skinnedPos.y, 0.0);
-        float phase = uTime * 2.0 + worldPos.x * 0.12 + worldPos.z * 0.12;
-        float sway = sin(phase) * localH * uWindStrength;
+        float bend = vLocalY * vLocalY; // quadratic bend: roots stay planted, tips flex
+        float gust = 0.65 + 0.35 * sin(uTime * 1.1 + worldPos.x * 0.04 + worldPos.z * 0.03);
+        float flutter = sin(uTime * 3.2 + worldPos.x * 0.35 + worldPos.z * 0.35);
+        float sway = flutter * bend * uWindStrength * gust;
         worldPos.x += uWindDir.x * sway;
         worldPos.z += uWindDir.z * sway;
+        // Slight downward dip when bent sideways so grass blades preserve arc length
+        worldPos.y -= abs(sway) * 0.15;
     }
 
     FragPos = worldPos.xyz;

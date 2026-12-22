@@ -450,12 +450,16 @@ void SimpleWorldRenderer::render(const glm::mat4& view, const glm::mat4& project
     for (size_t mi = 0; mi < m_models.size(); ++mi) {
         const auto& model = m_models[mi];
         m_scratch.clear();
+        const BoundingBox& bb = model->GetBoundingBox();
+        const float baseRadius = bb.IsValid() ? glm::length(bb.Extent()) : 5.0f;
         for (const auto& inst : m_instances) {
             if (inst.model != model) continue;
             // Frustum culling per instance (skip the test entirely when the
             // editor has disabled frustum culling globally).
             const glm::vec3 pos = glm::vec3(inst.modelMatrix[3]);
-            if (m_frustumCulling && !culler.isSphereInFrustum(pos, 5.0f)) continue;
+            const float instScale = glm::length(glm::vec3(inst.modelMatrix[0]));
+            if (m_frustumCulling && !culler.isSphereInFrustum(pos + glm::vec3(0.0f, baseRadius * instScale * 0.5f, 0.0f),
+                                                              baseRadius * instScale)) continue;
             InstanceData data;
             data.ModelMatrix = inst.modelMatrix;
             data.Color = inst.color;

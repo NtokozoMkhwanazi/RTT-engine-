@@ -1,5 +1,6 @@
 #include "Terrain.h"
 #include "TerrainOptimizations.h"
+#include "rhi/SparseTexture.h"    // sparse (virtual-page) heightfield storage
 #include "renderer/ShadowMapper.h"   // for the opt-in CSM shadow sampling
 #include "lighting/LightingEnvironment.h" // canonical sun / fog / sky standard
 #include "editor/config.h"               // forUI.txt Part 2/3: live splat params (Config::getTerrainSplatConfig)
@@ -38,6 +39,24 @@ extern const char* kTerrainRocksGroundRoughPath;
 extern const char* kTerrainAerialAlbedoPath;
 extern const char* kTerrainAerialNormalPath;
 extern const char* kTerrainAerialRoughPath;
+
+// Anisotropic filtering keeps ground detail crisp at grazing angles (without it
+// the mip chain blurs the terrain into mush toward the horizon). Clamped to a
+// sane 8x cap so the cost stays predictable on older GPUs.
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
+static void ApplyTerrainAniso(GLuint tex) {
+    GLfloat maxAniso = 1.0f;
+    glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+    if (maxAniso > 1.0f) {
+        glTextureParameterf(tex, GL_TEXTURE_MAX_ANISOTROPY_EXT,
+                            maxAniso < 8.0f ? maxAniso : 8.0f);
+    }
+}
 
 // Coastal rock material sets (coast_rocks / coast_land_rocks) — true-PBR
 // textures used for the rocky splat layers. These ship a packed ARM JPG (R=AO,
@@ -110,6 +129,15 @@ struct TerrainTexCache {
         if (roughOut != 0 || aoOut != 0) arm.emplace(k, std::make_pair(roughOut, aoOut));
     }
 
+    // Drop the cached handles WITHOUT calling glDeleteTextures. Used when the
+    // owning GL context is gone (or a test fixture creates its own context):
+    // the names belong to that other context, so deleting them here would hit
+    // unrelated objects or raise GL_INVALID_VALUE.
+    void forget() {
+        single.clear();
+        arm.clear();
+    }
+
     void clear() {
         for (auto& kv : single) {
             if (kv.second != 0) glDeleteTextures(1, &kv.second);
@@ -173,6 +201,7 @@ static GLuint LoadEXRTextureRGBA_uncached(const char* path) {
         {
             GLsizei levels = 1;
             for (int d = (w > h ? w : h); d >>= 1; ++levels) {}
+            ApplyTerrainAniso(tex);
             glTextureStorage2D(tex, levels, GL_RGBA16F, w, h);
         }
         glTextureSubImage2D(tex, 0, 0, 0, w, h, GL_RGBA, GL_HALF_FLOAT, pixels.data());
@@ -207,6 +236,7 @@ static GLuint LoadSRGBTexture_uncached(const char* path) {
     {
         GLsizei levels = 1;
         for (int d = (w > h ? w : h); d >>= 1; ++levels) {}
+        ApplyTerrainAniso(tex);
         glTextureStorage2D(tex, levels, GL_SRGB8, w, h);
     }
     glTextureSubImage2D(tex, 0, 0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px);
@@ -239,6 +269,7 @@ static GLuint LoadRTexture_uncached(const char* path) {
     {
         GLsizei levels = 1;
         for (int d = (w > h ? w : h); d >>= 1; ++levels) {}
+        ApplyTerrainAniso(tex);
         glTextureStorage2D(tex, levels, GL_R8, w, h);
     }
     glTextureSubImage2D(tex, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, px);
@@ -270,6 +301,7 @@ static GLuint LoadLinearRGBTexture_uncached(const char* path) {
     {
         GLsizei levels = 1;
         for (int d = (w > h ? w : h); d >>= 1; ++levels) {}
+        ApplyTerrainAniso(tex);
         glTextureStorage2D(tex, levels, GL_RGB8, w, h);
     }
     glTextureSubImage2D(tex, 0, 0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px);
@@ -305,6 +337,7 @@ static void LoadARMTexturesRaw(const char* path, GLuint& roughOut, GLuint& aoOut
         glTextureParameteri(id, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         GLsizei levels = 1;
         for (int d = (w > h ? w : h); d >>= 1; ++levels) {}
+        ApplyTerrainAniso(id);
         glTextureStorage2D(id, levels, GL_R8, w, h);
         std::vector<unsigned char> chan(w * h);
         for (int i = 0; i < w * h; ++i) chan[i] = px[i * 3 + channel];
@@ -427,6 +460,10 @@ void Terrain::ClearTextureCache() {
     g_terrainTexCache.clear();
 }
 
+void Terrain::ForgetTextureCache() {
+    g_terrainTexCache.forget();
+}
+
 Terrain::Terrain() : m_config() {}
 Terrain::Terrain(const TerrainConfig& config) : m_config(config) {}
 
@@ -539,19 +576,37 @@ bool Terrain::DecodeHeightmapFile(const std::string& path, float heightScale,
 
     if (data.empty()) return false;
 
-    // Remap [min,max] -> [0, heightScale].
+    // Remap [min,max] -> [0, heightScale] through a non-linear shaping curve.
+    // A plain linear remap turns a detail displacement map into uniform ramps
+    // as heightScale grows; the contrast curve + geological terracing below
+    // carves sharp peaks, flat walkable ledges and steep cliff faces instead.
+    // Both the CPU queries (getHeightAt) and the GPU displacement read this
+    // same grid, so whatever shape is produced here is the physics shape too.
     float mn = *std::min_element(data.begin(), data.end());
     float mx = *std::max_element(data.begin(), data.end());
     float span = (mx - mn);
     if (span <= 0.0f) span = 1.0f;
-    for (auto& v : data)
-        v = ((v - mn) / span) * heightScale;
+
+    constexpr float kHeightContrast  = 1.75f;  // >1 widens valley floors, sharpens peaks
+    constexpr float kTerraceSteps    = 6.0f;   // 0 disables terracing
+    constexpr float kTerraceSharpness = 1.5f;  // >1 steepens the cliff wall between ledges
+    for (auto& v : data) {
+        float shaped = std::pow((v - mn) / span, kHeightContrast);
+        if (kTerraceSteps > 0.0f) {
+            const float stepIdx = std::floor(shaped * kTerraceSteps);
+            const float frac    = shaped * kTerraceSteps - stepIdx;
+            const float ledge   = frac * frac * (3.0f - 2.0f * frac); // flat shelf -> steep wall
+            shaped = (stepIdx + std::pow(ledge, kTerraceSharpness)) / kTerraceSteps;
+        }
+        v = shaped * heightScale;
+    }
 
     // The terrain grid assumes a square heightfield — crop non-square inputs
     // to the smaller axis (no crash, no OOB texture subimage).
     if (w != h) {
         const int size = (w < h ? w : h);
-        std::vector<float> sq(static_cast<size_t>(size) * size, mn);
+        // Pad with 0 (post-remap ground level); `mn` is a raw source value.
+        std::vector<float> sq(static_cast<size_t>(size) * size, 0.0f);
         for (int y = 0; y < size; ++y)
             for (int x = 0; x < size; ++x)
                 sq[static_cast<size_t>(y) * size + x] =
@@ -632,8 +687,26 @@ void Terrain::initialize(const std::vector<float>* preloadedHeightmap, int prelo
     // every chunk's static grid by sampling this (GL_LINEAR = the same continuous
     // bilinear surface the CPU physics queries, so foot-planting always matches
     // the rendered terrain).
+    // Sparse (virtual-page) storage first, dense as the fallback. The sparse
+    // path lets the heightfield live in a driver-managed page pool, which is
+    // what makes a physically huge displacement surface affordable: only the
+    // pages that are actually committed exist in VRAM. RHI::glTexStorage2DSparseAMD
+    // commits the whole level for now (so every sculpt/upload hits resident
+    // memory), and returns false on any driver without the extension.
+    //
+    // On false the object MUST be recreated before the dense retry: a mid-way
+    // failure can leave sparse storage established, and glTextureStorage2D on
+    // such a texture raises GL_INVALID_OPERATION (leaving it storage-less, so
+    // the whole terrain would draw flat).
     glCreateTextures(GL_TEXTURE_2D, 1, &m_heightTexture);
-    glTextureStorage2D(m_heightTexture, 1, GL_R32F, m_config.heightmapSize, m_config.heightmapSize);
+    m_heightTextureSparse = RHI::glTexStorage2DSparseAMD(
+        m_heightTexture, m_config.heightmapSize, m_config.heightmapSize,
+        GL_R32F, GL_SPARSE_STORAGE_BIT_ARB);
+    if (!m_heightTextureSparse) {
+        glDeleteTextures(1, &m_heightTexture);
+        glCreateTextures(GL_TEXTURE_2D, 1, &m_heightTexture);
+        glTextureStorage2D(m_heightTexture, 1, GL_R32F, m_config.heightmapSize, m_config.heightmapSize);
+    }
     glTextureSubImage2D(m_heightTexture, 0, 0, 0, m_config.heightmapSize, m_config.heightmapSize,
                         GL_RED, GL_FLOAT, m_heightmap.data());
     glTextureParameteri(m_heightTexture, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -642,7 +715,8 @@ void Terrain::initialize(const std::vector<float>* preloadedHeightmap, int prelo
     glTextureParameteri(m_heightTexture, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glBindTexture(GL_TEXTURE_2D, 0);  // preserve prior unbind
     std::cout << "[Terrain] Heightmap texture uploaded (" << m_config.heightmapSize
-              << "x" << m_config.heightmapSize << " R32F)\n";
+              << "x" << m_config.heightmapSize << " R32F, "
+              << (m_heightTextureSparse ? "sparse" : "dense") << " storage)\n";
 
     // ---- Verify.txt: artist-authored terrain material textures ----
     // The artist's config (terrain_material block) specifies the albedo /
@@ -671,6 +745,7 @@ void Terrain::initialize(const std::vector<float>* preloadedHeightmap, int prelo
             {
                 GLsizei levels = 1;
                 for (int d = (w > h ? w : h); d >>= 1; ++levels) {}
+                ApplyTerrainAniso(m_desertTex);
                 glTextureStorage2D(m_desertTex, levels, GL_RGB8, w, h);
             }
             glTextureSubImage2D(m_desertTex, 0, 0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px);
@@ -805,6 +880,15 @@ void Terrain::initialize(const std::vector<float>* preloadedHeightmap, int prelo
     }
 
     // Layer 3 (snow peaks): tint-only — no texture asset, snow tint carries colour.
+
+    // Per-layer POM displacement maps. Optional: when a layer has no height
+    // asset the bind falls back to its roughness map (previous behaviour), so
+    // POM never samples an unbound unit.
+    for (int i = 0; i < 4; ++i) {
+        const std::string& heightPath = m_config.materialLayers[i].height;
+        if (!heightPath.empty())
+            m_splatLayers[i].height = LoadRTexture(heightPath.c_str());
+    }
 
     if (m_whiteTexture == 0) m_whiteTexture = CreateWhiteTexture();
     if (m_flatNormalTexture == 0) m_flatNormalTexture = CreateFlatNormalTexture();
@@ -1010,7 +1094,14 @@ int Terrain::bakeChunkMaterial(const TerrainChunk& chunk) {
                 (float)m_config.heightmapSize, (float)m_config.heightmapSize);
     glUniform1f(g_terrainBakeWaterLevel, 5.0f);
 
-    chunk.draw();
+    // The RVT bake uses its OWN plain VS+FS program (g_terrainBakeProgram) - it
+    // has no tessellation stages, so it must always draw triangles. Previously
+    // this followed terrainSplatTessEnabled(), and once the splat path had been
+    // loaded anywhere in the process every bake drew GL_PATCHES against a
+    // non-tessellation program: GL_INVALID_OPERATION, zero rasterized pixels,
+    // and an empty/uninitialised material atlas (which the live terrain then
+    // sampled as flat/garbage shading).
+    chunk.draw(GL_TRIANGLES);
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
@@ -1467,24 +1558,17 @@ void Terrain::renderGBuffer(const glm::mat4& view, const glm::mat4& projection,
 }
 
 float Terrain::getHeightAt(float worldX, float worldZ) const {
-    if (!m_initialized) return 0.0f;
+    if (!m_initialized || m_heightmap.empty() || m_config.heightmapSize <= 0)
+        return 0.0f;
 
-    int chunkX, chunkY;
-    getChunkCoords(worldX, worldZ, chunkX, chunkY);
-    ChunkCoord coord{chunkX, chunkY};
-
-    auto it = m_chunks.find(coord);
-    if (it != m_chunks.end()) {
-        float localX = fmod(worldX, m_config.chunkSize);
-        if (localX < 0) localX += m_config.chunkSize;
-        float localZ = fmod(worldZ, m_config.chunkSize);
-        if (localZ < 0) localZ += m_config.chunkSize;
-        return it->second->getHeightAt(localX, localZ);
-    }
-
-    // Fallback (chunk not loaded yet): bilinear sample of the master heightmap
-    // with the same 1-texel-per-meter mapping the loaded-chunk path and the GPU
-    // displacement shader use, so loaded and unloaded regions agree exactly.
+    // Always bilinearly sample the MASTER heightmap - the same float grid that
+    // is uploaded as the GL_R32F uHeightMap texture the tessellation/vertex
+    // shader displaces with. The chunk height grid is a downsampled copy
+    // (chunkSize / chunkResolution metres per vertex, e.g. 7.8 m), so reading
+    // it put physics, foliage and foot IK on a coarse polygon ramp while the
+    // GPU rendered the full-resolution sculpted surface. Sampling the master
+    // grid with the shared 1-texel-per-metre mapping keeps CPU and GPU within
+    // a texel everywhere, loaded chunk or not.
     return terrain::sampleHeightBilinear(m_heightmap.data(),
                                          m_config.heightmapSize, worldX, worldZ);
 }
@@ -1559,62 +1643,6 @@ void Terrain::renderSplat(const glm::mat4& view, const glm::mat4& projection,
 
     if (visibleChunks.empty()) {
         static int emptyWarnFrame = 0;
-        if (std::getenv("TDBG") && m_chunks.size() > 0) {
-            static bool dumped = false;
-            if (!dumped && emptyWarnFrame > 150) {
-                dumped = true;
-                int shown = 0;
-                int lodHist[8] = {0,0,0,0,0,0,0,0};
-                const TerrainChunk* nearest = nullptr; float nd = 1e30f;
-                for (const auto& [coord, chunk] : m_chunks) {
-                    ++lodHist[std::min(7, std::max(0, chunk->getLOD()))];
-                    const float d = chunk->getDistanceToCamera(cameraPos);
-                    if (d < nd) { nd = d; nearest = chunk.get(); }
-                }
-                std::cerr << "[TDBG] lodHist 0..7:";
-                for (int i = 0; i < 8; ++i) std::cerr << " " << lodHist[i];
-                std::cerr << "\n";
-                if (nearest) {
-                    const glm::vec3 mn = nearest->getBoundsMin(), mx = nearest->getBoundsMax();
-                    const glm::vec3 c = (mn + mx) * 0.5f, he = (mx - mn) * 0.5f;
-                    std::cerr << "[TDBG] nearest dist=" << nd << " lod=" << nearest->getLOD()
-                              << " boundsMin=(" << mn.x << "," << mn.y << "," << mn.z << ")"
-                              << " boundsMax=(" << mx.x << "," << mx.y << "," << mx.z << ")"
-                              << " inFrustum=" << culler.isBoxInFrustum(c, he) << "\n";
-                }
-                for (const auto& [coord, chunk] : m_chunks) {
-                    if (shown++ >= 4) break;
-                    const glm::vec3 mn = chunk->getBoundsMin(), mx = chunk->getBoundsMax();
-                    const glm::vec3 c = (mn + mx) * 0.5f, he = (mx - mn) * 0.5f;
-                    int rejectPlane = -1;
-                    for (int i = 0; i < 6; ++i) {
-                        const TerrainOptimizations::FrustumCuller::Plane& pl = culler.plane(i);
-                        const float r = he.x * std::abs(pl.normal.x) +
-                                        he.y * std::abs(pl.normal.y) +
-                                        he.z * std::abs(pl.normal.z);
-                        if (glm::dot(pl.normal, c) + pl.distance + r < 0.0f) { rejectPlane = i; break; }
-                    }
-                    std::cerr << "[TDBG] chunk " << coord.x << "," << coord.y
-                              << " boundsMin=(" << mn.x << "," << mn.y << "," << mn.z << ")"
-                              << " boundsMax=(" << mx.x << "," << mx.y << "," << mx.z << ")"
-                              << " lod=" << chunk->getLOD()
-                              << " rejectPlane=" << rejectPlane << "\n";
-                }
-                std::cerr << "[TDBG] cam=(" << cameraPos.x << "," << cameraPos.y << "," << cameraPos.z
-                          << ") chunks=" << m_chunks.size() << " frustumSkip=" << skippedFrustum
-                          << " lodSkip=" << skippedLOD << "\n";
-                for (int c = 0; c < 4; ++c) {
-                    std::cerr << "[TDBG] proj col" << c << " = "
-                              << projection[c][0] << " " << projection[c][1] << " "
-                              << projection[c][2] << " " << projection[c][3] << "\n";
-                }
-                for (int c = 0; c < 4; ++c) {
-                    std::cerr << "[TDBG] view col" << c << " = "
-                              << view[c][0] << " " << view[c][1] << " "
-                              << view[c][2] << " " << view[c][3] << "\n";
-                }
-            }
-        }
         if (++emptyWarnFrame % 180 == 0) {
             std::cout << "[Terrain] renderSplat: 0 visible chunks (total="
                       << m_chunks.size() << ", culling=" << m_frustumCulling
@@ -1644,6 +1672,8 @@ void Terrain::renderSplat(const glm::mat4& view, const glm::mat4& projection,
     // uLightDir is the SUNSHINE direction (terrain_splat.frag computes
     // L = normalize(-uLightDir)). The environment stores surface->sun, so negate.
     params.lightDir   = -env.sunDirection;
+    params.sunColor   = env.sunColor;
+    params.sunIntensity = env.sunIntensity;
     params.waterLevel = 5.0f;
     params.heightmapSize = m_config.heightmapSize;
     params.texScale    = Config::getTerrainSplatConfig().globalTextureScale; // forUI.txt: live from UI
@@ -1724,6 +1754,10 @@ void Terrain::renderSplat(const glm::mat4& view, const glm::mat4& projection,
         // channel (crevices darken); otherwise neutral white.
         GLuint ao     = layer.ao ? layer.ao
                                  : (layer.rough ? layer.rough : whiteFallback);
+        // POM height: the layer's displacement map when authored, otherwise
+        // proxy from roughness (what the shader used before height maps existed).
+        GLuint height = layer.height ? layer.height
+                                     : (layer.rough ? layer.rough : whiteFallback);
         glActiveTexture(GL_TEXTURE0 + kSplatFirstAlbedoUnit + i);
         glBindTexture(GL_TEXTURE_2D, albedo);
         glActiveTexture(GL_TEXTURE0 + kSplatFirstNormalUnit + i);
@@ -1732,6 +1766,8 @@ void Terrain::renderSplat(const glm::mat4& view, const glm::mat4& projection,
         glBindTexture(GL_TEXTURE_2D, rough);
         glActiveTexture(GL_TEXTURE0 + kSplatFirstAoUnit     + i);
         glBindTexture(GL_TEXTURE_2D, ao);
+        glActiveTexture(GL_TEXTURE0 + kSplatFirstHeightUnit + i);
+        glBindTexture(GL_TEXTURE_2D, height);
     }
     glActiveTexture(GL_TEXTURE0);  // default back to unit 0
 

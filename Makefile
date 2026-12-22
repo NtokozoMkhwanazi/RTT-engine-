@@ -88,6 +88,7 @@ endif
 SRC_CPP := \
 	$(wildcard animationSystem/*.cpp) \
 	$(wildcard boneSystem/*.cpp) \
+	$(wildcard cameraSystem/*.cpp) \
 	$(wildcard components/*.cpp) \
 	$(wildcard demo/*.cpp) \
 	$(wildcard ecs/*.cpp) \
@@ -104,6 +105,8 @@ SRC_CPP := \
 	$(wildcard rhi/*.cpp) \
 	$(wildcard shaderSystem/*.cpp) \
 	$(wildcard world/*.cpp) \
+	$(wildcard examples/*.cpp) \
+	$(wildcard examples/*/*.cpp) \
 	$(wildcard utils/*.cpp)
 
 # ImGui source files (compiled from local copy)
@@ -274,6 +277,17 @@ engine: $(BIN_DIR)/$(ENGINE_APP)
 	@echo "  Full engine built: $(BIN_DIR)/$(ENGINE_APP)"
 	@echo "  Run with: make run   (or make run-headless)"
 	@echo "========================================"
+
+# ============================================================
+#  ImGui stack audit (static, no build required)
+# ============================================================
+# ImGui aborts debug builds when a validated stack is unbalanced at a window or
+# frame boundary ("Missing PopID()" / "Missing PopStyleColor()" /
+# "Missing End()"). Those asserts depend on which panels are visible, so they
+# are easy to miss at runtime. This scans the sources instead and exits non-zero
+# on issues, so CI fails instead of the editor aborting.
+audit-imgui:
+	@python3 tools/imgui_stack_audit.py
 
 # ============================================================
 #  Run the whole engine (self-check tests, then engine boot)
@@ -467,4 +481,4 @@ release:
         test-character test-camera test-world test-rhi test-terrain-pipeline test-integration \
         test-quick test-list test-memory-debug \
         bot-viewport-test geoterrain-test \
-        editor engine run run-headless
+        editor engine run run-headless audit-imgui

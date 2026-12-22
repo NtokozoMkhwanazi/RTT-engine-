@@ -10,7 +10,11 @@
 // shader by sampling the master heightmap texture (Unreal-style GPU terrain);
 // the shader derives the heightmap UV from the world XZ, so position-only.
 struct TerrainVertex {
-    glm::vec3 position;  // world-space grid position (y unused)
+    // world-space grid position. y is NOT the surface height (the vertex
+    // shader displaces by the heightmap): it is the SKIRT offset, 0 for the
+    // grid itself and negative for the duplicated skirt ring that hangs below
+    // the chunk border to hide cracks against a neighbour at a coarser LOD.
+    glm::vec3 position;
 };
 
 // Terrain shader (shared across all chunks, initialized once)
@@ -142,7 +146,11 @@ public:
     void updateLOD(const glm::vec3& cameraPos, float lodDistance);
 
     // Render the chunk (no shader setup - call Terrain::renderBatch first)
-    void draw() const;
+    // Draws the chunk's static mesh. `prim` is GL_TRIANGLES for the
+    // VS+FS fallback and GL_PATCHES (patch = 3 control vertices) when the
+    // 4-stage tessellation pipeline is linked. A mismatched primitive with a
+    // bound TES aborts the draw with GL_INVALID_OPERATION (0x502).
+    void draw(GLenum prim = GL_TRIANGLES) const;
 
     // Get chunk world position
     glm::vec3 getWorldPosition() const;
@@ -181,6 +189,8 @@ public:
 
 private:
     void createMesh();
+    // Fills m_indices for `lod`, including the border skirts.
+    void buildIndices(int lod);
     void updateBounds();
     void generateIndices(int lod);
 
@@ -191,6 +201,8 @@ private:
     std::vector<float> m_heights;
     std::vector<TerrainVertex> m_vertices;
     std::vector<unsigned int> m_indices;
+    // First index of the duplicated skirt layer inside m_vertices.
+    unsigned int m_skirtBase = 0;
 
     GLuint m_VAO = 0, m_VBO = 0, m_EBO = 0;
 

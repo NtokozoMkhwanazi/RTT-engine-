@@ -612,6 +612,20 @@ void TerrainChunk::generateHeightmapFromData(std::vector<float> heights) {
     createMesh();
 }
 
+void TerrainChunk::draw(GLenum prim) const {
+    if (!m_loaded || m_VAO == 0) return;
+
+    glBindVertexArray(m_VAO);
+
+    // When tessellation is live the TES consumes GL_PATCHES; with only a
+    // VS+FS bound program it consumes GL_TRIANGLES. A mismatched primitive with
+    // a bound TES raises GL_INVALID_OPERATION (0x502) — the exact failure the
+    // renderSplat() patch-parameter call is for.
+    glDrawElements(prim, (GLsizei)m_indices.size(), GL_UNSIGNED_INT, 0);
+
+    glBindVertexArray(0);
+}
+
 void TerrainChunk::createMesh() {
     if (!m_loaded) return;
 
@@ -623,33 +637,30 @@ void TerrainChunk::createMesh() {
     float worldStartX = m_chunkX * m_chunkSize;
     float worldStartZ = m_chunkY * m_chunkSize;
 
-    m_vertices.resize(vertsPerSide * vertsPerSide);
+    const int gridVerts = vertsPerSide * vertsPerSide;
+    // Grid layer + a duplicated skirt layer that hangs straight down from the
+    // border. Neighbouring chunks pick their LOD independently, so a coarse
+    // chunk's border cuts straight across the finer neighbour's wavy edge; the
+    // gap between them showed as sky-coloured slivers and lit vertical "walls"
+    // along every chunk border. The skirt fills that gap with geometry instead
+    // of stitching indices (which would need neighbour-LOD awareness).
+    m_vertices.resize(gridVerts * 2);
+    m_skirtBase = (unsigned int)gridVerts;
+    const float skirtDrop = std::max(4.0f, std::min(40.0f, step * 2.0f));
 
     for (int z = 0; z < vertsPerSide; z++) {
         for (int x = 0; x < vertsPerSide; x++) {
-            TerrainVertex& v = m_vertices[z * vertsPerSide + x];
+            TerrainVertex v{};
             v.position.x = worldStartX + x * step;
             v.position.z = worldStartZ + z * step;
-            v.position.y = 0.0f;  // displaced in the vertex shader (UV derived in-shader)
+            v.position.y = 0.0f;  // grid: no skirt offset (height comes from the heightmap)
+            m_vertices[z * vertsPerSide + x] = v;
+            v.position.y = -skirtDrop;
+            m_vertices[gridVerts + z * vertsPerSide + x] = v;
         }
     }
 
-    for (int z = 0; z < m_resolution; z++) {
-        for (int x = 0; x < m_resolution; x++) {
-            int topLeft = z * vertsPerSide + x;
-            int topRight = topLeft + 1;
-            int bottomLeft = (z + 1) * vertsPerSide + x;
-            int bottomRight = bottomLeft + 1;
-
-            m_indices.push_back(topLeft);
-            m_indices.push_back(bottomLeft);
-            m_indices.push_back(topRight);
-
-            m_indices.push_back(topRight);
-            m_indices.push_back(bottomLeft);
-            m_indices.push_back(bottomRight);
-        }
-    }
+    buildIndices(0);
 
     updateBounds();
 
@@ -773,32 +784,67 @@ void TerrainChunk::updateLOD(const glm::vec3& cameraPos, float lodDistance) {
     }
 }
 
-void TerrainChunk::generateIndices(int lod) {
+void TerrainChunk::buildIndices(int lod) {
     m_indices.clear();
 
-    int step = 1 << lod;
-    int vertsPerSide = m_resolution + 1;
+    const int step = 1 << lod;
+    const int vertsPerSide = m_resolution + 1;
+    const unsigned int skirtBase = m_skirtBase;
 
+    auto pushTri = [this](unsigned int a, unsigned int b, unsigned int c) {
+        m_indices.push_back(a);
+        m_indices.push_back(b);
+        m_indices.push_back(c);
+    };
+
+    // --- surface grid -------------------------------------------------------
+    // The last cell is CLAMPED to the chunk border instead of being skipped.
+    // With a resolution that is not a multiple of the step (46 is not a
+    // multiple of 4 at LOD 2) the old `continue` dropped the final strip of
+    // every coarse chunk, leaving a hole along its +X / +Z border.
     for (int z = 0; z < m_resolution; z += step) {
+        const int z1 = std::min(z + step, m_resolution);
         for (int x = 0; x < m_resolution; x += step) {
-            int topLeft = z * vertsPerSide + x;
-            int topRight = topLeft + step;
-            int bottomLeft = (z + step) * vertsPerSide + x;
-            int bottomRight = bottomLeft + step;
+            const int x1 = std::min(x + step, m_resolution);
+            const unsigned int topLeft     = (unsigned int)(z  * vertsPerSide + x);
+            const unsigned int topRight    = (unsigned int)(z  * vertsPerSide + x1);
+            const unsigned int bottomLeft  = (unsigned int)(z1 * vertsPerSide + x);
+            const unsigned int bottomRight = (unsigned int)(z1 * vertsPerSide + x1);
 
-            if (topRight >= vertsPerSide * vertsPerSide ||
-                bottomLeft >= vertsPerSide * vertsPerSide ||
-                bottomRight >= vertsPerSide * vertsPerSide) continue;
-
-            m_indices.push_back(topLeft);
-            m_indices.push_back(bottomLeft);
-            m_indices.push_back(topRight);
-
-            m_indices.push_back(topRight);
-            m_indices.push_back(bottomLeft);
-            m_indices.push_back(bottomRight);
+            pushTri(topLeft, bottomLeft, topRight);
+            pushTri(topRight, bottomLeft, bottomRight);
         }
     }
+
+    // --- border skirts ------------------------------------------------------
+    // One quad per border segment, emitted with BOTH windings so the skirt is
+    // visible from either side regardless of the viewer's side of the gap.
+    auto skirtQuad = [&](unsigned int topA, unsigned int topB) {
+        const unsigned int botA = skirtBase + topA;
+        const unsigned int botB = skirtBase + topB;
+        pushTri(topA, botA, topB);
+        pushTri(topB, botA, botB);
+        pushTri(topA, topB, botA);
+        pushTri(topB, botB, botA);
+    };
+
+    for (int x = 0; x < m_resolution; x += step) {
+        const int x1 = std::min(x + step, m_resolution);
+        skirtQuad((unsigned int)x, (unsigned int)x1);                                   // z = 0
+        skirtQuad((unsigned int)(m_resolution * vertsPerSide + x),
+                  (unsigned int)(m_resolution * vertsPerSide + x1));                   // z = max
+    }
+    for (int z = 0; z < m_resolution; z += step) {
+        const int z1 = std::min(z + step, m_resolution);
+        skirtQuad((unsigned int)(z * vertsPerSide),
+                  (unsigned int)(z1 * vertsPerSide));                                  // x = 0
+        skirtQuad((unsigned int)(z * vertsPerSide + m_resolution),
+                  (unsigned int)(z1 * vertsPerSide + m_resolution));                    // x = max
+    }
+}
+
+void TerrainChunk::generateIndices(int lod) {
+    buildIndices(lod);
 
     if (m_EBO != 0) {
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_EBO);
@@ -807,10 +853,3 @@ void TerrainChunk::generateIndices(int lod) {
     }
 }
 
-void TerrainChunk::draw() const {
-    if (!m_loaded || m_VAO == 0 || m_lod >= 3) return;
-
-    glBindVertexArray(m_VAO);
-    glDrawElements(GL_TRIANGLES, (GLsizei)m_indices.size(), GL_UNSIGNED_INT, 0);
-    glBindVertexArray(0);
-}

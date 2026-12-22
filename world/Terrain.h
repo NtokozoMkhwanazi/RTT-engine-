@@ -58,6 +58,7 @@ public:
             std::string normal;
             std::string rough;
             std::string ao;
+            std::string height;  // displacement map for POM (empty = proxy rough)
         };
         TerrainMaterialLayer materialLayers[4];
         std::string desertAlbedoPath;
@@ -89,6 +90,12 @@ public:
     // context is still alive, during editor/engine teardown.
     static void ClearTextureCache();
 
+    // Drop cached texture handles without deleting them. Use when the GL
+    // context that created them is already gone (context recreation, or test
+    // fixtures that each create their own context) so stale names are not
+    // reused and no cross-context glDeleteTextures is attempted.
+    static void ForgetTextureCache();
+
     void update(const glm::vec3& cameraPos, float dt);
     void render(const glm::mat4& view, const glm::mat4& projection,
                 const glm::vec3& cameraPos, float fovDegrees = 45.0f,
@@ -109,6 +116,8 @@ public:
 
     float getHeightAt(float worldX, float worldZ) const;
     glm::vec3 getNormalAt(float worldX, float worldZ) const;
+    const std::vector<float>& getHeightmap() const { return m_heightmap; }
+    int getHeightmapSize() const { return m_config.heightmapSize; }
     bool isLoadedAt(float worldX, float worldZ) const;
     const TerrainConfig& getConfig() const { return m_config; }
     size_t getActiveChunkCount() const { return m_chunks.size(); }
@@ -143,6 +152,14 @@ public:
 
     // Master heightmap texture (GPU displacement source).
     GLuint getHeightTexture() const { return m_heightTexture; }
+
+    // True when the heightfield texture was allocated out of the driver's
+    // sparse (virtual) page pool and fully page-committed
+    // (GL_ARB_sparse_texture / GL_AMD_sparse_texture via
+    // RHI::glTexStorage2DSparseAMD). False means it fell back to plain dense
+    // glTextureStorage2D -- the normal case on Mesa/llvmpipe. Diagnostic only;
+    // every upload path works identically either way.
+    bool isHeightTextureSparse() const { return m_heightTextureSparse; }
 
     // RVT-style material cache: multi-layer auto-material baked into an atlas
     // once per chunk, then sampled per-pixel (no per-frame layer blending).
@@ -190,6 +207,7 @@ private:
     std::map<ChunkCoord, std::unique_ptr<TerrainChunk>> m_chunks;
 
     GLuint m_heightTexture = 0;   // GL_R32F master heightmap (GPU displacement)
+    bool m_heightTextureSparse = false;  // allocated on sparse virtual pages
     GLuint m_desertTex = 0;       // tiling rock albedo (dry-desert material)
     GLuint m_desertNormalTex = 0; // PBR normal map (EXR, half float)
     GLuint m_desertRoughTex = 0;  // PBR roughness map (EXR, half float)
@@ -205,6 +223,7 @@ private:
         GLuint normal = 0;   // GL_RGBA16F (EXR world/GL normal)
         GLuint rough  = 0;   // GL_R8 (JPG) or GL_RGBA16F (EXR)
         GLuint ao     = 0;   // GL_R8 (JPG), or 0 (proxied from rough)
+        GLuint height = 0;   // GL_R8 displacement map for POM, or 0 (proxy from rough)
     };
     std::array<SplatLayerTextures, 4> m_splatLayers;
     GLuint m_whiteTexture = 0;        // 1x1 white fallback for tint-only / missing maps

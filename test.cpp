@@ -60,6 +60,7 @@
 #include "shaderSystem/Shader.h"
 #include "renderer/DebugRenderer.h"  // g_debugRenderer for skeleton debug
 #include "boneSystem/Skeleton.h"    // Skeleton, BoneInfo for skeleton debug
+#include "boneSystem/SkeletonDebug.h" // shared skeleton-bone traversal (matches editor overlay)
 #include <glm/gtc/matrix_inverse.hpp>  // glm::affineInverse
 #include "editor/render_pipeline.h"
 #include "editor/world_manager.h"
@@ -459,65 +460,42 @@ static CharacterInput KeyboardInput(const Input::InputState& ks) {
     else playModel->DrawStatic(*shader);
 
     // ---- Skeleton debug overlay ----
-    // When editor.uiState.showSkeletonDebug is on, draw the bone hierarchy
-    // as wireframe lines using the final bone matrices. Bones are in model
-    // space, so we transform by the character's model matrix.
-    if (g_editor.uiState.showSkeletonDebug && cc.skeleton() && animator) {
+    // Draw bones from Animator::globalBoneMatrices (model-space bone transforms),
+    // NOT the skinning palette: skinning matrices include the inverse bind
+    // offset, so they do not sit on the visible mesh joints.
+    if (g_editor.uiState.showSkeletonDebug && cc.skeleton() && animator &&
+        g_editor.uiState.skeletonView != Editor::Editor::UIState::SkeletonView::ModelOnly) {
         const glm::mat4& modelMat = cc.modelMatrix();
-        [[maybe_unused]] const auto& bones = cc.skeleton()->bones;
-        [[maybe_unused]] const auto& boneMaps = cc.skeleton()->boneMapping;
-        const auto& finalMats = cc.debugFinalBones();
-        if (!finalMats.empty()) {
-            // Walk the AssimpNodeData hierarchy to draw parent-child bone lines
-            // We use the bindTransform (local) to compute world positions.
+        const auto& globalMats = animator->globalBoneMatrices;
+        if (!globalMats.empty()) {
             const Skeleton* skel = cc.skeleton();
-            // Recursively draw the skeleton from the root node
-            std::function<void(const AssimpNodeData&, const glm::mat4&)>
-                drawBoneTree = [&](const AssimpNodeData& node, const glm::mat4& parentWorld) {
-                    glm::mat4 localTransform = node.transform;
-                    // If this node maps to a bone, use the final bone matrix
-                    // (already includes animation) instead of bindTransform.
-                    glm::mat4 worldTransform = parentWorld * localTransform;
-
-                    if (node.boneIndex >= 0 && node.boneIndex < (int)finalMats.size()) {
-                        // Use the animated bone transform for this node
-                        // The final bone matrices are in model space (they already
-                        // include the model matrix offset, so we need to use them
-                        // directly with the character's model matrix).
-                        const glm::mat4& boneModel = finalMats[node.boneIndex];
-                        glm::vec3 bonePos = modelMat * boneModel * glm::vec4(0, 0, 0, 1);
-                        // Draw from parent's position to this bone's position
-                        // (parent already drawn in the recursive call)
-                        // For root bone, just draw a small marker
-                        if (node.boneIndex == skel->rootBoneIndex) {
-                            // Root bone: draw a small cross
-                            const float sz = 0.1f;
-                            g_debugRenderer.drawLine(bonePos - glm::vec3(sz,0,0), bonePos + glm::vec3(sz,0,0), glm::vec3(1,0.3f,0.3f));
-                            g_debugRenderer.drawLine(bonePos - glm::vec3(0,0,sz), bonePos + glm::vec3(0,0,sz), glm::vec3(1,0.3f,0.3f));
-                            g_debugRenderer.drawLine(bonePos - glm::vec3(0,sz,0), bonePos + glm::vec3(0,sz,0), glm::vec3(1,0.3f,0.3f));
-                        }
-                        // Draw bone axes (colored cross at each joint)
-                        if (g_editor.uiState.showBoneAxes) {
-                            const float axisSz = 0.05f;
-                            g_debugRenderer.drawLine(bonePos, bonePos + glm::vec3(axisSz, 0, 0), glm::vec3(1, 0.2f, 0.2f));
-                            g_debugRenderer.drawLine(bonePos, bonePos + glm::vec3(0, axisSz, 0), glm::vec3(0.2f, 1, 0.2f));
-                            g_debugRenderer.drawLine(bonePos, bonePos + glm::vec3(0, 0, axisSz), glm::vec3(0.2f, 0.2f, 1));
-                        }
-                        // Store current position for children to draw from
-                        glm::vec3 parentPos = bonePos;
-                        for (const auto& child : node.children) {
-                            glm::vec3 childPos = modelMat * finalMats[child.boneIndex >= 0 ? child.boneIndex : 0] * glm::vec4(0,0,0,1);
-                            g_debugRenderer.drawLine(parentPos, childPos, glm::vec3(0.9f, 0.9f, 0.2f));
-                            drawBoneTree(child, worldTransform);
-                        }
-                    } else {
-                        // Non-bone node: still traverse children
-                        for (const auto& child : node.children) {
-                            drawBoneTree(child, worldTransform);
-                        }
+            SkeletonDebug::ForEachBone(skel, globalMats, modelMat,
+                [&](const SkeletonDebug::BoneVisit& b) {
+                    const glm::vec3 bonePos = b.worldPos;
+                    if (b.parentBone >= 0 && b.parentBone < (int)globalMats.size()) {
+                        const glm::vec3 parentPos = glm::vec3(
+                            modelMat * globalMats[b.parentBone] * glm::vec4(0, 0, 0, 1));
+                        g_debugRenderer.drawLine(parentPos, bonePos, glm::vec3(0.9f, 0.85f, 0.2f));
                     }
-                };
-            drawBoneTree(skel->rootNode, modelMat);
+                    if (b.isRoot) {
+                        const float sz = 0.1f;
+                        g_debugRenderer.drawLine(bonePos - glm::vec3(sz,0,0), bonePos + glm::vec3(sz,0,0), glm::vec3(1,0.3f,0.3f));
+                        g_debugRenderer.drawLine(bonePos - glm::vec3(0,0,sz), bonePos + glm::vec3(0,0,sz), glm::vec3(1,0.3f,0.3f));
+                        g_debugRenderer.drawLine(bonePos - glm::vec3(0,sz,0), bonePos + glm::vec3(0,sz,0), glm::vec3(1,0.3f,0.3f));
+                    }
+                    if (g_editor.uiState.showBoneAxes) {
+                        const glm::mat4& bm = b.worldMatrix;
+                        glm::vec3 ax = glm::vec3(bm[0]), ay = glm::vec3(bm[1]), az = glm::vec3(bm[2]);
+                        const float lx = glm::length(ax), ly = glm::length(ay), lz = glm::length(az);
+                        ax = lx > 1e-6f ? ax / lx : glm::vec3(1,0,0);
+                        ay = ly > 1e-6f ? ay / ly : glm::vec3(0,1,0);
+                        az = lz > 1e-6f ? az / lz : glm::vec3(0,0,1);
+                        const float axisSz = 0.07f;
+                        g_debugRenderer.drawLine(bonePos, bonePos + ax * axisSz, glm::vec3(1, 0.2f, 0.2f));
+                        g_debugRenderer.drawLine(bonePos, bonePos + ay * axisSz, glm::vec3(0.2f, 1, 0.2f));
+                        g_debugRenderer.drawLine(bonePos, bonePos + az * axisSz, glm::vec3(0.2f, 0.2f, 1));
+                    }
+                });
         }
     }
 }
@@ -1177,16 +1155,20 @@ static int runEditorApp(const AppOptions& opts) {
             }
         }
         const bool playing = g_editor.isPlaying();
+        const bool paused = g_editor.wasPlaying() && !playing;
+        const bool playActive = playing || paused;
         // The bot is always present in the viewport (loaded at startup). Play
         // mode just hands the player control; exiting keeps the bot visible.
+        // Pause keeps the session active (playWasActive stays true) so Resume
+        // does not log a second enter.
         if (playing && !playWasActive) {
             followCamInit = false;
             followCamZoomOffset = 0.0f;  // reset zoom offset from slider on play-enter
             std::cout << "[Engine] Entering play mode\n";
-        } else if (!playing && playWasActive) {
+        } else if (!playActive && playWasActive) {
             std::cout << "[Engine] Exiting play mode\n";
         }
-        playWasActive = playing;
+        playWasActive = playActive;
 
         // Headless: auto-enter play mode and drive the scripted cinematic demo.
         if (opts.headless && !playing) {
@@ -1308,11 +1290,14 @@ static int runEditorApp(const AppOptions& opts) {
                 }
             }
 
-            // Apply playback speed from the slider (0.25x–4x). Scales the
-            // simulation dt so the character plays faster/slower.
+            // Apply playback speed from the slider (0.25x–4x) and the Game
+            // Speed multiplier. Scales the simulation dt so the character
+            // plays faster/slower. Paused freezes the simulation.
             const float playbackSpeed = play.isLoaded()
                 ? play.character().playbackSpeed : 1.0f;
-            play.update(dt * playbackSpeed, in, terrain);
+            if (!paused) {
+                play.update(dt * playbackSpeed * std::max(0.0f, g_editor.gameSpeed()), in, terrain);
+            }
 
             // Solid world objects (boulders/rocks/trees) carry static physics
             // colliders: resolve the character's capsule against them so it
@@ -1320,7 +1305,7 @@ static int runEditorApp(const AppOptions& opts) {
             // the velocity component heading into the surface is killed
             // (slides along / stops at the rock). Mirrors the editor's
             // updatePlayMode path.
-            if (worldManager.getPhysicsWorld()) {
+            if (!paused && worldManager.getPhysicsWorld()) {
                 AnimatedCharacter& ccM = play.character();
                 glm::vec3 feet = ccM.position;
                 glm::vec3 vel = ccM.velocity;

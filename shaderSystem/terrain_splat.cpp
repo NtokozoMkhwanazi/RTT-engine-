@@ -7,8 +7,18 @@
 #include <memory>
 #include <iostream>
 
+// Sparse / ARBIild surface geometry (GL4.6+).
+// GLAD wires glTexStorageSparseAMD; the ARB_*_buffer entry points live in
+// glad.h but this GL backend only uses the AMD form. Guard so a build
+// without sparse support still compiles and runs at full speed.
+#ifndef GL_SPARSE_STORAGE_BIT_ARB
+#define GL_SPARSE_STORAGE_BIT_ARB 0x0400
+#endif
+
 #include "Shader.h"          // shaderSystem/Shader.h  (file-based GLSL loader)
 #include "editor/config.h"   // Config::getShaderPath
+#include "world/Terrain.h"   // Terrain::m_heightTexture (sparse heightfield hook)
+#include <iostream>
 
 // Lazy, load-once splat shader. The Shader class reads the .vert/.frag files
 // via Config::getShaderPath("terrain_splat.vert") etc. It mirrors how
@@ -80,14 +90,17 @@ Shader* terrainSplatLoad() {
     }
 
     // Bind the sampler uniforms to the texture units documented in the header.
+
     sh->use();
     sh->setInt("uHeightMap",        0);
     sh->setInt("uSplatMap",         kSplatControlUnit);
+
     for (int i = 0; i < 4; ++i) {
         sh->setInt("uAlbedoLayers[" + std::to_string(i) + "]", kSplatFirstAlbedoUnit + i);
         sh->setInt("uNormalLayers[" + std::to_string(i) + "]", kSplatFirstNormalUnit + i);
         sh->setInt("uRoughLayers[" + std::to_string(i) + "]", kSplatFirstRoughUnit + i);
         sh->setInt("uAOLayers[" + std::to_string(i) + "]",    kSplatFirstAoUnit + i);
+        sh->setInt("uHeightLayers[" + std::to_string(i) + "]", kSplatFirstHeightUnit + i);
     }
     glUseProgram(0);
     return sh;
@@ -107,6 +120,8 @@ void terrainSplatBind(Shader* sh, const TerrainSplatParams& p) {
     sh->setMat4("uProjection", p.projection);
     sh->setVec3("uViewPos",    p.viewPos);
     sh->setVec3("uLightDir",   p.lightDir);
+    sh->setVec3("uSunColor",   p.sunColor);
+    sh->setFloat("uSunIntensity", p.sunIntensity);
     sh->setFloat("uWaterLevel", p.waterLevel);
 
     // --- heightfield geometry ---

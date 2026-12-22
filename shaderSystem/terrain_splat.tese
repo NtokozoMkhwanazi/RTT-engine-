@@ -1,78 +1,119 @@
 #version 430 core
-// ============================================================================
-// terrain_splat.tese — tessellation evaluation shader for the heightfield
-// splat path. Pairs with terrain_splat.tesc (triangle patches) + .vert + .frag.
-// ============================================================================
-// Interpolates the patch control points (the VS-displaced triangle corners)
-// across the subdivided domain and RE-DISPLACES by the master GL_R32F
-// heightfield at the subdivided density, so the displacement is geometrically
-// smooth between the coarse VS grid vertices instead of a faceted plane.
-//
-// The re-displacement uses the EXACT same heightfield convention as the vertex
-// shader (world Y = texture(uHeightMap, (worldXZ+0.5)/uHeightMapSize).r) and
-// the analytical-normal stencil from the VS comments), so the tessellated
-// geometry stays in lock-step with the CPU heightfield used for physics /
-// foot-planting. The varyings output here match the names the fragment shader
-// expects (vWorldPos/vWorldNormal/vWorldUV/vViewDir), so the SAME .frag works
-// for the tessellated and non-tessellated (VS+FS) paths.
-// ============================================================================
-layout(triangles, ccw, equal_spacing) in;
+layout(triangles, ccw, fractional_even_spacing) in;
 
-layout(location=0) in vec3 tcWorldPos[];     // from TCS (out location 0)
+layout(location=0) in vec3 tcWorldPos[];
 layout(location=1) in vec3 tcWorldNormal[];
 layout(location=2) in vec2 tcWorldUV[];
 layout(location=3) in vec3 tcViewDir[];
+layout(location=4) in float tcSkirtDrop[];
+layout(location=5) in float tcWorldCurvature[];
 
-// Outputs to the fragment shader — locations MUST match terrain_splat.frag's `in`.
 layout(location=0) out vec3 vWorldPos;
 layout(location=1) out vec3 vWorldNormal;
 layout(location=2) out vec2 vWorldUV;
 layout(location=3) out vec3 vViewDir;
+layout(location=4) out float vSkirtDrop;
+layout(location=5) out float vWorldCurvature;
 
 uniform mat4 uView;
 uniform mat4 uProjection;
 uniform vec3 uViewPos;
 uniform sampler2D uHeightMap;
-uniform vec2 uHeightMapSize;   // heightmap texel dims (== world extent in metres)
-uniform float uTexScale;       // metres per detail tile (for vWorldUV)
-uniform float uHeightScale;    // world-Y range of the heightmap (for FS POM normalization; displacement uses the CPU-scaled texture directly)
+uniform vec2 uHeightMapSize;
+uniform float uTexScale;
+uniform float uHeightScale;
 
-// World XZ (metres) -> heightmap UV in [0,1]. Mirrors toHeightUV() in the VS.
 vec2 toHeightUV(vec2 worldXZ) {
     return (worldXZ + 0.5) / uHeightMapSize;
 }
-// Height at a world XZ position (world Y, metres). Matches the VS sampler.
-float sampleHeight(vec2 worldXZ) {
+
+float sampleBaseHeight(vec2 worldXZ) {
     return texture(uHeightMap, toHeightUV(worldXZ)).r;
 }
-// Analytical terrain normal from the height gradient (same as the VS).
-vec3 terrainNormal(vec2 worldXZ) {
-    const float k = 1.0;
-    float hL = sampleHeight(worldXZ + vec2(-k, 0.0));
-    float hR = sampleHeight(worldXZ + vec2(+k, 0.0));
-    float hD = sampleHeight(worldXZ + vec2(0.0, -k));
-    float hU = sampleHeight(worldXZ + vec2(0.0, +k));
-    float dhdx = (hR - hL) / (2.0 * k);
-    float dhdz = (hU - hD) / (2.0 * k);
-    return normalize(vec3(-dhdx, 1.0, -dhdz));
+
+// Smooth 2D value noise (avoids high-frequency sin() static spikes)
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float smoothNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Smooth ridged fBm for geological rock strata & natural ground undulation
+float ridgedFbm(vec2 p) {
+    float sum = 0.0;
+    float amp = 0.5;
+    float freq = 1.0;
+    mat2 rot = mat2(0.8, -0.6, 0.6, 0.8);
+    for (int i = 0; i < 3; ++i) {
+        float n = 1.0 - abs(smoothNoise(p * freq) * 2.0 - 1.0);
+        sum += (n * n) * amp;
+        p = rot * p;
+        freq *= 2.07;
+        amp *= 0.48;
+    }
+    return sum;
+}
+
+// Combined height function (heightmap + slope-aware micro-relief)
+// Kept coherent so normal stencil and displacement match 1:1.
+float evalDetailedHeight(vec2 worldXZ, float distFade) {
+    float baseH = sampleBaseHeight(worldXZ);
+    if (distFade <= 0.001) return baseH;
+
+    // Estimate macro slope from heightmap
+    const float ks = 0.5;
+    float dx = (sampleBaseHeight(worldXZ + vec2(ks, 0.0)) - sampleBaseHeight(worldXZ - vec2(ks, 0.0))) / (2.0 * ks);
+    float dz = (sampleBaseHeight(worldXZ + vec2(0.0, ks)) - sampleBaseHeight(worldXZ - vec2(0.0, ks))) / (2.0 * ks);
+    float slope = 1.0 - normalize(vec3(-dx, 1.0, -dz)).y;
+
+    // Gentle undulation on flat ground (~2cm, safe for foot IK) + stronger crags on cliffs (~14cm)
+    float detailAmp = mix(0.02, 0.14, smoothstep(0.15, 0.55, slope));
+    float relief = (ridgedFbm(worldXZ * 0.45) - 0.45) * detailAmp * distFade;
+    return baseH + relief;
 }
 
 void main() {
-    // Interpolated world XZ across the patch domain (corners are VS-displaced).
     vec2 worldXZ = gl_TessCoord.x * tcWorldPos[0].xz
                  + gl_TessCoord.y * tcWorldPos[1].xz
                  + gl_TessCoord.z * tcWorldPos[2].xz;
 
-    // Heightmap texture already contains world-Y in metres (CPU remap
-    // [0,1] -> [0, heightScale] before upload). No extra scaling needed;
-    // uHeightScale is for the fragment shader's POM normalization only.
-    float h = sampleHeight(worldXZ);
-    vec3 worldPos = vec3(worldXZ.x, h, worldXZ.y);
+    float skirtDrop = gl_TessCoord.x * tcSkirtDrop[0]
+                    + gl_TessCoord.y * tcSkirtDrop[1]
+                    + gl_TessCoord.z * tcSkirtDrop[2];
 
-    vWorldPos    = worldPos;
-    vWorldNormal = terrainNormal(worldXZ);
-    vWorldUV     = worldXZ / max(uTexScale, 1e-4);
-    vViewDir     = uViewPos - worldPos;
+    float camDist  = distance(uViewPos.xz, worldXZ);
+    float distFade = 1.0 - smoothstep(20.0, 75.0, camDist);
 
-    gl_Position  = uProjection * uView * vec4(worldPos, 1.0);
+    // Sample center + 4 neighbors for tight normal and curvature
+    const float k = 0.25;
+    float hC = evalDetailedHeight(worldXZ, distFade);
+    float hL = evalDetailedHeight(worldXZ + vec2(-k, 0.0), distFade);
+    float hR = evalDetailedHeight(worldXZ + vec2(+k, 0.0), distFade);
+    float hD = evalDetailedHeight(worldXZ + vec2(0.0, -k), distFade);
+    float hU = evalDetailedHeight(worldXZ + vec2(0.0, +k), distFade);
+
+    float dhdx = (hR - hL) / (2.0 * k);
+    float dhdz = (hU - hD) / (2.0 * k);
+
+    vec3 worldPos = vec3(worldXZ.x, hC + skirtDrop, worldXZ.y);
+
+    vWorldPos       = worldPos;
+    vWorldNormal    = normalize(vec3(-dhdx, 1.0, -dhdz));
+    vWorldUV        = worldXZ / max(uTexScale, 1e-4);
+    vViewDir        = uViewPos - worldPos;
+    vSkirtDrop      = skirtDrop;
+    vWorldCurvature = clamp((hC - 0.25 * (hL + hR + hD + hU)) * 4.0, -1.0, 1.0);
+
+    gl_Position = uProjection * uView * vec4(worldPos, 1.0);
 }

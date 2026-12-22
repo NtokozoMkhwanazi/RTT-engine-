@@ -42,6 +42,7 @@ class Shader;
 //   9..12 : uRoughLayers[0..3]
 //   13..16: uAOLayers[0..3]
 //   17    : uSplatMap (optional control map; bind a white 1x1 texture if unused)
+//   21..24: uHeightLayers[0..3] (POM displacement maps; bind rough if absent)
 //   20    : uShadowMapArray (CSM cascade 2D-array; bound by the host when
 //          params.shadowEnabled is true — kept high to avoid colliding with
 //          the layer units above)
@@ -50,6 +51,7 @@ static constexpr int kSplatFirstNormalUnit = 5;
 static constexpr int kSplatFirstRoughUnit  = 9;
 static constexpr int kSplatFirstAoUnit       = 13;
 static constexpr int kSplatControlUnit      = 17;
+static constexpr int kSplatFirstHeightUnit  = 21;
 static constexpr int kSplatShadowUnit       = 20;
 
 struct TerrainSplatParams {
@@ -58,6 +60,8 @@ struct TerrainSplatParams {
     glm::mat4  projection = glm::mat4(1.0f);
     glm::vec3  viewPos    = glm::vec3(0.0f);
     glm::vec3  lightDir   = glm::normalize(glm::vec3(0.5f, 1.0f, 0.3f));
+    glm::vec3  sunColor   = glm::vec3(1.0f, 0.98f, 0.92f); // linear RGB key-sun colour
+    float      sunIntensity = 1.0f;                        // key-sun radiance multiplier
     float      waterLevel = 5.0f;
 
     // heightfield geometry
@@ -74,7 +78,10 @@ struct TerrainSplatParams {
     // The height value is normalized to [0,1] by heightScale before the
     // parallax math, so a single parallaxScale controls the visible effect.
     float      heightScale   = 100.0f;   // world-Y range of the heightmap (normalize [0,1])
-    float      parallaxScale = 0.04f;    // POM strength in detail-UV units; 0 disables
+    // POM off by default: the tessellation path physically displaces the
+    // vertices to the heightmap, so a fragment-shader parallax offset would
+    // reintroduce the visual-vs-physical gap that makes feet appear to float.
+    float      parallaxScale = 0.0f;     // POM strength in detail-UV units; 0 disables
 
     // ---- height-based splat layers (sand, grass, rock, snow) ------------------
     // Preferred world-Y elevation + blend half-width + slope preference
@@ -132,9 +139,11 @@ struct TerrainSplatParams {
     // VS grid vertices. outer/inner are the MAX levels; 1 = no subdivision.
     // tessFadeDist is the camera distance (metres) over which levels fade to 1.
     // These are no-ops if the program fell back to VS+FS.
-    float      tessFactorOuter    = 4.0f;
-    float      tessFactorInner    = 4.0f;
-    float      tessFadeDist       = 80.0f;
+    // 32x on a 7.8 m chunk quad gives ~24 cm triangles near the camera, dense
+    // enough to carry the displacement detail instead of relying on POM.
+    float      tessFactorOuter    = 32.0f;
+    float      tessFactorInner    = 32.0f;
+    float      tessFadeDist       = 60.0f;
 };
 
 // Lazily load (file-backed) the splat shader. Returns nullptr on failure.

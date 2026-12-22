@@ -7,7 +7,7 @@
 ![Vulkan](https://img.shields.io/badge/Vulkan-1.0-purple)
 ![FSR3](https://img.shields.io/badge/FSR3-EASU%2BRCAS-orange)
 ![Platform](https://img.shields.io/badge/Platform-Linux-6f42c1)
-![Tests](https://img.shields.io/badge/Tests-899%20passing%20of%20905%20across%20143%20suites-yellowgreen)
+![Tests](https://img.shields.io/badge/Tests-905%20passing%20across%20143%20suites-brightgreen)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 **lightweight 3D engine core** built for scalability and high-performance
@@ -27,11 +27,23 @@ physics, play-mode character with motion matching, follow camera, demo recorder,
 GPU profiler and GPS simulation) and runs its main loop.
 
 ---
+## 🆕 What's New
+
+- **Full test suite green** — 905 tests across 143 suites pass (`make test`); the engine self-check gate runs the same suite before boot.
+- **Config-driven engine** — `engine_config.json` drives the character, NPC roster, terrain (chunk size, resolution, height scale, heightmap), terrain material layers, terrain splat PBR (POM / normals / tessellation), vegetation densities, physics, render settings, atmosphere and world objects. `config/world_objects.json` stays in sync with the `world_objects` section (enforced by a test).
+- **GL ↔ Vulkan parity** — OpenGL and Vulkan render the same scenes to identical pixels (verified headless via offscreen readback), including instanced rendering, depth, FSR3 EASU + RCAS, motion vectors and SSAO.
+- **Vulkan GPU skinning** — 4-bone linear blend skinning in the Vulkan path (descriptor set + triple-buffered skinned vertex SSBO), matching the OpenGL shader.
+- **Rendering pipeline** — deferred G-buffer pass + PBR lighting + forward transparents, 3-cascade CSM shadows (PCF), SSAO (half-res, 64-sample kernel + blur), SSR, bloom, auto-exposure, ACES tone mapping and procedural water.
+- **Physics constraints** — hinge (with motor and 5-DOF lock), distance and plane constraints, split-impulse penetration resolve, time-of-impact / CCD and character floor snapping.
+- **Animation tooling** — hybrid animation graph (FSM + motion matching + blending), skeleton retargeting, playback recorder/player, preview playback (overrides FSM for a selected clip) and in-place character hot-swap.
+- **Geospatial tooling** — built-in HTTP status server with an HTML viewer, NMEA feed management, Geo terminal commands and proximity safety geofencing.
+
+---
 ## Current focus on engine GIF
   
 **Hardware Constraint Note**: All benchmarking and tests are conducted on a low-specification machine **AMD Ryzen 3700U with Radeon Vega 10 Integrated Graphics**. This engine has been highly optimized specifically for this hardware architecture. Because this integrated card shares system memory and features exceptionally rigid memory-layout constraints, minor programmatic inaccuracies or oversized data transfers easily trigger full VRAM saturation and GPU driver context losses (crashes). Therefore, data systems—such as our virtualized geometry pipeline—are completely GPU-driven and written using strict, high-performance C++ memory layouts. On discrete, higher-tier desktop graphics cards, the performance will scale substantially higher, but our primary development philosophy remains strictly bound to extracting maximum performance from constrained, low-spec hardware
 
-**NOTE** GIFs take time to load due to being heavy uncompressed files >2mb...and these Tests dont include Physics system yet still figuring out how to actually expose physics in Editor for ease of use.   
+**NOTE** GIFs take time to load due to being heavy uncompressed files >2mb. The physics system now has unit test coverage (collision, constraints, character controller, floor snap); editor-side physics authoring is still a work in progress.
 
 
 (Engine core) NPC tests. this test uses wasd spceifically single direction key W for driving motion. Near grazing smear of the terrain ... looks better from far looks worse closer to the terrain but solves the artifact stretching issue by re-projecting uv on cliffs or high points instead of strecthing the texture causing the artifact where cliffs look smeared or stretched. 
@@ -61,7 +73,13 @@ GPU profiler and GPS simulation) and runs its main loop.
 
 ### Core Systems
 - **Real-time Rendering** — OpenGL 4.5 with batching, instancing, frustum culling and a persistent buffer pool
-- **Render Hardware Interface (RHI)** — dual-backend abstraction in `rhi/`: OpenGL (low/optimized, default, full renderer) and Vulkan (high quality — device/swapchain, depth-tested instanced scene rendering, SPIR-V pipelines compiled from GLSL with `glslc`). Both backends render the same scenes to identical pixels, verified headless via offscreen readback. The Vulkan backend also draws the ImGui editor UI into the swapchain (`imgui_impl_vulkan`) over the 3D scene, and supports a swapchain scene + ImGui overlay.
+- **Deferred + Forward+ Pipeline** — deferred G-buffer (view-space position, normal, albedo/metallic, roughness/AO/emissive, depth) → screen-space PBR lighting → forward pass for transparents; clustered/Forward+ light binning for the forward path (`renderer/DeferredRenderer.h`, `lighting/ClusteredForward.h`)
+- **Render Hardware Interface (RHI)** — dual-backend abstraction in `rhi/`: OpenGL (low/optimized, default, full renderer) and Vulkan (high quality — device/swapchain, depth-tested instanced scene rendering, SPIR-V pipelines compiled from GLSL with `glslc`, GPU skinned-character pipeline). Both backends render the same scenes to identical pixels, verified headless via offscreen readback. The Vulkan backend also draws the ImGui editor UI into the swapchain (`imgui_impl_vulkan`) over the 3D scene, and supports a swapchain scene + ImGui overlay.
+- **Shadows** — 3-cascade cascaded shadow maps (logarithmic splits) with PCF filtering (`renderer/ShadowMapper.h`)
+- **Screen-Space Effects** — SSAO (64-sample hemisphere kernel, half-res, separable blur, composite) and SSR (screen-space ray march + blur + composite), on GL and Vulkan (SSAO parity tested)
+- **Post-Processing** — bloom extract + Gaussian blur, log-average auto-exposure, ACES tone mapping and gamma output (`renderer/PostProcess.h`)
+- **Procedural Water** — wave-animated, semi-transparent water plane driven by a CVar sea level; normals, sun glint, tint and foam are generated in-shader from the shared `LightingEnvironment` (`renderer/WaterRenderer.h`)
+- **Terrain Rendering** — 4-layer splat PBR with parallax occlusion mapping, normal mapping and GPU tessellation; RVT-style terrain texture baking (`shaderSystem/terrain_splat.*`, `world/Terrain.*`)
 - **FSR3 Upscaling** — AMD FidelityFX Super Resolution spatial upscaling (EASU edge-directed 4-tap upscaler) plus RCAS sharpness, compiled to compute/SPIR-V at build time; a GLSL 3.30 port of the canonical 12-tap filter backs the GL path (Phase 4+).
 - **Motion Vectors** — previous-frame model matrices (`OffscreenInstance.prevModel`, offset 80) feed per-pixel screen-space velocity (RG32f) for temporal reprojection (Phase 3).
 - **PBR Materials** — Cook-Torrance BRDF (GGX distribution, Smith visibility, Fresnel-Schlick), ACES tone-mapping and gamma-correct output, shared math across both RHI backends.
@@ -69,27 +87,31 @@ GPU profiler and GPS simulation) and runs its main loop.
 - **Clustered / Forward+ Lighting** — logarithmic-Z, uniform-XY-tiled light binning (CPU layer, `lighting/ClusteredForward.h`) over an inward-facing 6-plane cluster test against light bounding spheres; consumes the unified `LightingEnvironment`.
 - **Physical Sky** — analytic Rayleigh + Mie + sun-disk radiance model (`lighting/PhysicalSky.h`) feeding the skybox/scatter tile.
 - **CVar Console** — dependency-free runtime variable registry (`lighting/CVar.h`) with O(1) handle access and live `config/cvars.ini` persistence for artist iteration.
-- **Physics System** — GJK/EPA collision detection, constraints, rigid bodies and a character controller
-- **Motion Matching** — Advanced character locomotion with trajectory prediction and a KD-tree pose search
-- **Animation System** — Locomotion FSM, GPU skinning, foot planting / foot IK and animation blending
-- **World System** — Chunked terrain with LOD, vegetation, RVT-style terrain pipeline and world-object placement
-- **Lighting System** — Dynamic + clustered lighting with UBO-based light management and a single canonical `LightingEnvironment`
-- **Memory Management** — Custom memory arenas, memory pools, asset management and caching
-- **Geospatial System** — GPS tracking, InfluxDB time-series data, Kalman/TFLite predictive models and terrain-projected digital-twin visualization (Phase 5)
+- **Physics System** — GJK/EPA collision detection, rigid bodies, character controller, time-of-impact / CCD and constraint solver: plane, distance, hinge, hinge motor, 5-DOF hinge lock, split-impulse penetration resolve and character floor snapping (`physicsSystem/`)
+- **Motion Matching** — trajectory prediction, KD-tree pose search (SIMD/AVX2 build path), transition graph and transition clip generation (`motionMatching/`)
+- **Animation System** — locomotion FSM, hybrid animation graph (FSM + motion matching + blending), GPU skinning (GL + Vulkan), foot planting / two-bone leg IK, skeleton retargeting, playback recorder/player, preview playback and in-place hot-swap (`animationSystem/`)
+- **World System** — chunked terrain with LOD and async chunk loading, vegetation scattering, RVT-style terrain pipeline, world-object placement with physics colliders and heightfield terrain import (`world/`)
+- **Lighting System** — dynamic + clustered lighting with UBO-based light management and a single canonical `LightingEnvironment`
+- **Memory Management** — Custom memory arenas, memory pools, asset management, texture size budget checks and caching
+- **Geospatial System** — GPS tracking, NMEA feed management, InfluxDB time-series storage, Kalman/TFLite predictive models, proximity safety geofencing, a built-in HTTP status server with an HTML viewer, a Geo terminal, and terrain-projected digital-twin visualization (Phase 5)
 - **Virtualized Geometry** — Optional cluster lists per mesh drive GPU-driven culling (`vkCmdDrawIndexedIndirect` on Vulkan) instead of per-instance draw call dispatch (Phase 1+).
+- **Configuration** — `engine_config.json` (character, NPCs, terrain, terrain material, terrain splat PBR, vegetation, physics, render, atmosphere, world objects) and `config/world_objects.json`; both are editable from the editor and persisted with `Config::saveConfig`.
 
 ### Editor (Dear ImGui)
 - **Dark theme** with toolbar, menu bar, and tabbed panels (Outliner / Layers / World / **Geo**)
 - **Graphics backend toggle** — **View → Graphics** switches OpenGL ↔ Vulkan for the next launch (persisted to `graphics_api.cfg`); on Vulkan the editor UI itself renders through the swapchain (`imgui_impl_vulkan`) over the 3D scene
 - **Geo tracking panel** — live GPS fix, NMEA feeds, Kalman trajectory prediction, InfluxDB storage, all wired into the left panel (F8)
+- **Engine Settings panel** — edits terrain, terrain splat PBR, vegetation, world objects and other config live; persists to `engine_config.json`
 - **Transform gizmos** — Translate / Rotate / Scale tools
 - **Click-to-select picking** — Ray-pick entities in the viewport
 - **Entity management** — Create, duplicate, delete, rename (with undo/redo)
 - **Inspector** — Edit transform, mesh/material and model properties
 - **Scene save/load** — JSON serialization (`scene.json`)
+- **Animation tools** — playback recorder/player, preview playback of a selected clip, profile ring for the live IK debug panel
 - **Camera modes** — FreeFly, ThirdPerson, FirstPerson, Orbit, Cinematic
 - **GPU Profiler** — Hierarchical, persistent GPU/CPU timing with frame-history graphs and CSV export (`AdvancedGPUProfiler`)
 - **Debug rendering** — Skeleton debug, physics debug, trajectory overlay
+- **UI** — phosphor icon set, outliner cache, UI layout/config persistence (`imgui.ini`, `engine_ui.ini`, `ui_panel.cfg`), ImGui stack audit tool (`tools/imgui_stack_audit.py`)
 
 ### Engine Entry Point (`test.cpp`)
 - **Self-check gate** — runs all 905 unit + integration tests (143 suites) before boot; refuses to boot on failure
@@ -203,7 +225,7 @@ The Google Test suite covers every engine system (run one at a time with `make <
 
 | Target | Coverage |
 |--------|----------|
-| `make test-physics` | Collision (GJK/EPA), gravity, restitution, friction, raycasts, constraints, character controller |
+| `make test-physics` | Collision (GJK/EPA), gravity, restitution, friction, raycasts, constraint solver (plane / distance / hinge / motor / 5-DOF), character floor snap |
 | `make test-motion-matching` | Pose search, KD-tree, gait phase, foot planting, root motion, blending, hybrid FSM, bone SOA |
 | `make test-character` | Character controller, terrain snapping |
 | `make test-play-mode` | PlayModeController: load, input, jump, crouch, preview, diagnostics |
@@ -212,7 +234,7 @@ The Google Test suite covers every engine system (run one at a time with `make <
 | `make test-math` | Vectors, matrices, quaternions, projections, jitter |
 | `make test-world` | Terrain heightmaps, chunks, LOD, normals; scene manager |
 | `make test-terrain-pipeline` | Heightfield sampling, texel mapping, RVT baking |
-| `make test-rhi` | RHI: GL/Vulkan backends, offscreen 3D scenes, depth + instancing, swapchain present, GL↔Vulkan pixel parity, FSR3 EASU, motion vectors |
+| `make test-rhi` | RHI: GL/Vulkan backends, offscreen 3D scenes, depth + instancing, swapchain present, GL↔Vulkan pixel parity, FSR3 EASU + RCAS, motion vectors, SSAO parity, Vulkan skinning |
 | `make test-integration` | Input → FSM → motion matching → pose sync, end to end |
 | `make test-quick` | Fast subset (skips slow/perf tests) |
 | `make test-list` | List all available tests |
@@ -222,30 +244,36 @@ editor, CVar, lighting/Clustered/Forward+/PhysicalSky, Geo, standalone apps) can
 run via gtest filters, e.g. `./bin/test_runner --gtest_filter='RHI*'`. The full list
 is available with `make test-list`.
 
+Other tested systems: motion-matching KD-tree SIMD, hot-swap character, preview
+playback, playback recorder/player, texture budget, skeleton retargeting, world
+importer, world-object culling / async / physics invariants, Geo feeds (NMEA),
+Geo HTTP server, 3D Kalman, safety geofence, Geo terminal, terrain bridge, UI
+config persistence and viewport rendering safety.
+
 ---
 
 ## 📁 Project Structure
 
 ```
-animationSystem/  Locomotion FSM, motion matching integration, GPU skinning, foot IK, retargeting
+animationSystem/  Locomotion FSM, hybrid graph, motion matching integration, GPU skinning, foot/leg IK, retargeting, hot-swap
 boneSystem/       Skeleton definitions, bone debug rendering
 cameraSystem/     ThirdPersonCamera, CameraController, cinematic demo script
 components/       Core entity/component definitions
 demo/             Demo recorder/player, demo configuration
 docs/             ARCHITECTURE.md, TROUBLESHOOTING.md, notes/ (per-system design notes)
 ecs/              Entity-Component-System (archetypes, blueprints, relationships, events, jobs)
-editor/           ImGui editor, PlayModeController, EditorApplication, render pipeline, world manager
+editor/           ImGui editor, PlayModeController, EditorApplication, render pipeline, world manager, playback recorder, Geo terminal
 external/         Third-party libraries (Dear ImGui, JetBrains Mono)
-geospatial/       GeoAPI: GPS tracking, InfluxDB, Kalman/TFLite prediction, GeoTerrain Phase 5
+geospatial/       GeoAPI: GPS tracking, NMEA feeds, InfluxDB, Kalman/TFLite prediction, safety geofencing, HTTP server, GeoTerrain Phase 5
 include/          GLAD OpenGL loader headers (KHR, glad)
 lighting/         Clustered/Forward+, Physical Sky, CVar console, LightingEnvironment, RenderFrameContext
 memory/           Memory arenas, pools, asset manager
 meshSystem/       Mesh loading and optimization
 modelSystem/      FBX/GLTF model loading (Assimp), skeleton, skinning
 motionMatching/   KD-tree pose search, trajectory prediction, foot planting
-physicsSystem/    GJK/EPA collision, rigid bodies, constraints, character controller
+physicsSystem/    GJK/EPA collision, rigid bodies, constraint solver (plane/distance/hinge/motor), TOI/CCD, character controller
 playerSystem/     Character controller
-renderer/         Renderer, GPU profilers, debug rendering, post-processing, shadows
+renderer/         Renderer, DeferredRenderer, SSAO, SSR, post-processing (bloom/auto-exposure/ACES), CSM shadow mapper, procedural water, GPU profilers, debug rendering
 rhi/              Render Hardware Interface: RHI.h + OpenGL/Vulkan backends, GLSL→SPIR-V shaders
 shaderSystem/     Shader loading, skybox, terrain splat, PBR, post-processing
 src/              Editor application main (editor_main.cpp), renderer GLAD loader
@@ -309,9 +337,8 @@ build/            Object files + SPIR-V shaders (generated)
 - **`docs/notes/`** — per-system design and investigation notes (animation,
   camera, lighting, motion matching, memory, rendering, geo, physics, UI).
 
-> Test status: the last full run on 2026-12-22 reported **899 passed and 6 failed**
-> out of 905 tests (143 suites). See [AUDIT_REPORT.md](AUDIT_REPORT.md) for the
-> open findings.
+> Test status: the last full run on 2026-12-22 reported **905 passed, 0 failed**
+> (905 tests across 143 suites).
 
 ## 📝 License
 

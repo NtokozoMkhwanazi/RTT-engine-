@@ -59,7 +59,7 @@ TEST(UndoRedoTest, TransformDragUndoRestoresRedoReapplies) {
     const ecs::EntityID id = MakeNamed("DragTarget", glm::vec3(0, 0, 0));
     ASSERT_NE(id, ecs::INVALID_ENTITY_ID);
 
-    auto* t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    auto* t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
     const ecs::TransformComponent before = *t;
 
@@ -75,12 +75,12 @@ TEST(UndoRedoTest, TransformDragUndoRestoresRedoReapplies) {
     EXPECT_TRUE(UndoRedo::CanUndo());
 
     UndoRedo::Undo();
-    t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
     EXPECT_EQ(t->position, glm::vec3(0, 0, 0));
 
     UndoRedo::Redo();
-    t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
     EXPECT_EQ(t->position, glm::vec3(5, 5, 5));
 }
@@ -90,7 +90,7 @@ TEST(UndoRedoTest, TransformDragUnchangedPushesNothing) {
     const ecs::EntityID id = MakeNamed("NoChange", glm::vec3(1, 1, 1));
     ASSERT_NE(id, ecs::INVALID_ENTITY_ID);
 
-    auto* t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    auto* t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
     UndoRedo::RecordTransformStart(id, *t);
     UndoRedo::RecordTransformEnd(id, *t);  // nothing moved
@@ -121,16 +121,16 @@ TEST(UndoRedoTest, CreateUndoDeletesRedoRecreatesWithState) {
 
     UndoRedo::Undo();
     EXPECT_FALSE(EntityManager::EntityExists(e.id));
-    EXPECT_EQ(W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{e.id}), nullptr);
+    EXPECT_EQ(W().getComponentArchetype<ecs::TransformComponent>(e.id), nullptr);
 
     UndoRedo::Redo();
     const ecs::EntityID recreated = FindByName("UndoSphere");
     ASSERT_NE(recreated, ecs::INVALID_ENTITY_ID);
 
-    auto* t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{recreated});
+    auto* t = W().getComponentArchetype<ecs::TransformComponent>(recreated);
     ASSERT_NE(t, nullptr);
     EXPECT_EQ(t->position, glm::vec3(7, 8, 9));
-    auto* m = W().getComponentArchetype<ecs::MeshComponent>(ecs::Entity{recreated});
+    auto* m = W().getComponentArchetype<ecs::MeshComponent>(recreated);
     ASSERT_NE(m, nullptr);
     EXPECT_EQ(m->meshType, ecs::MeshType::Sphere);
     EXPECT_EQ(m->color, glm::vec3(0.2f, 0.4f, 0.6f));
@@ -142,7 +142,7 @@ TEST(UndoRedoTest, CreateManyUndoRedoRestoresHierarchy) {
     const ecs::EntityID child = MakeNamed("BP_Child", glm::vec3(2, 0, 0));
     ASSERT_NE(parent, ecs::INVALID_ENTITY_ID);
     ASSERT_NE(child, ecs::INVALID_ENTITY_ID);
-    W().setParent(ecs::Entity{child}, ecs::Entity{parent});
+    W().setParent(child, parent);
     SUCCEED();
 
     UndoRedo::RecordCreateMany({parent, child});
@@ -158,11 +158,11 @@ TEST(UndoRedoTest, CreateManyUndoRedoRestoresHierarchy) {
     EXPECT_NE(p2, parent);  // ids change across destroy/recreate
 
     // Parent link must be restored (so the hierarchy survives undo/redo).
-    ecs::Entity par = W().getParent(ecs::Entity{c2});
+    ecs::Entity par = W().getParent(c2);
     EXPECT_TRUE(par.isValid());
     EXPECT_EQ(par.id, p2);
 
-    auto* pt = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{p2});
+    auto* pt = W().getComponentArchetype<ecs::TransformComponent>(p2);
     ASSERT_NE(pt, nullptr);
     EXPECT_EQ(pt->position, glm::vec3(1, 0, 0));
 }
@@ -177,13 +177,13 @@ TEST(UndoRedoTest, DeleteUndoRestoresRedoDeletes) {
     ASSERT_NE(id, ecs::INVALID_ENTITY_ID);
 
     UndoRedo::RecordDelete(id);
-    W().destroyEntity(ecs::Entity{id});
+    W().destroyEntity(id);
     EXPECT_FALSE(EntityManager::EntityExists(id));
 
     UndoRedo::Undo();
     const ecs::EntityID restored = FindByName("UndoDel");
     ASSERT_NE(restored, ecs::INVALID_ENTITY_ID);
-    auto* t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{restored});
+    auto* t = W().getComponentArchetype<ecs::TransformComponent>(restored);
     ASSERT_NE(t, nullptr);
     EXPECT_EQ(t->position, glm::vec3(3, 4, 5));
 
@@ -251,7 +251,7 @@ TEST(UndoRedoTest, CoalescesRapidDragsOnSameEntity) {
     UndoRedo::Clear();
     const ecs::EntityID id = MakeNamed("Coalesce", glm::vec3(0, 0, 0));
     ASSERT_NE(id, ecs::INVALID_ENTITY_ID);
-    auto* t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    auto* t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
 
     // Drag 1: 0 -> 2.
@@ -268,13 +268,13 @@ TEST(UndoRedoTest, CoalescesRapidDragsOnSameEntity) {
 
     // A single undo goes all the way back to the first drag's start.
     UndoRedo::Undo();
-    t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
     EXPECT_FLOAT_EQ(t->position.x, 0.0f);
 
     // One redo applies the final state of the merged drags.
     UndoRedo::Redo();
-    t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
     EXPECT_FLOAT_EQ(t->position.x, 4.0f);
 }
@@ -286,8 +286,8 @@ TEST(UndoRedoTest, DoesNotCoalesceDragsOnDifferentEntities) {
     ASSERT_NE(a, ecs::INVALID_ENTITY_ID);
     ASSERT_NE(b, ecs::INVALID_ENTITY_ID);
 
-    auto* ta = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{a});
-    auto* tb = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{b});
+    auto* ta = W().getComponentArchetype<ecs::TransformComponent>(a);
+    auto* tb = W().getComponentArchetype<ecs::TransformComponent>(b);
     ASSERT_NE(ta, nullptr);
     ASSERT_NE(tb, nullptr);
 
@@ -300,10 +300,10 @@ TEST(UndoRedoTest, DoesNotCoalesceDragsOnDifferentEntities) {
     UndoRedo::RecordTransformEnd(b, *tb);
 
     UndoRedo::Undo();  // undoes b only
-    tb = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{b});
+    tb = W().getComponentArchetype<ecs::TransformComponent>(b);
     ASSERT_NE(tb, nullptr);
     EXPECT_FLOAT_EQ(tb->position.x, 0.0f);
-    ta = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{a});
+    ta = W().getComponentArchetype<ecs::TransformComponent>(a);
     ASSERT_NE(ta, nullptr);
     EXPECT_FLOAT_EQ(ta->position.x, 3.0f);  // a untouched
 }
@@ -312,7 +312,7 @@ TEST(UndoRedoTest, DoesNotCoalesceAfterWindow) {
     UndoRedo::Clear();
     const ecs::EntityID id = MakeNamed("CoalWindow", glm::vec3(0));
     ASSERT_NE(id, ecs::INVALID_ENTITY_ID);
-    auto* t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    auto* t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
 
     UndoRedo::RecordTransformStart(id, *t);
@@ -326,7 +326,7 @@ TEST(UndoRedoTest, DoesNotCoalesceAfterWindow) {
     UndoRedo::RecordTransformEnd(id, *t);
 
     UndoRedo::Undo();  // undo the second drag only
-    t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
     EXPECT_FLOAT_EQ(t->position.x, 1.0f);
     EXPECT_TRUE(UndoRedo::CanUndo());  // first drag is still undoable
@@ -365,7 +365,7 @@ TEST(UndoRedoTest, TransformHistoryRemapsOnLoad) {
     UndoRedo::Clear();
     const ecs::EntityID id = MakeNamed("PersistTf", glm::vec3(0, 0, 0));
     ASSERT_NE(id, ecs::INVALID_ENTITY_ID);
-    auto* t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    auto* t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
 
     UndoRedo::RecordTransformStart(id, *t);
@@ -375,25 +375,25 @@ TEST(UndoRedoTest, TransformHistoryRemapsOnLoad) {
 
     ASSERT_TRUE(SceneManager::SaveScene(kHistoryScene, W()));
     UndoRedo::Undo();
-    t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
     EXPECT_EQ(t->position, glm::vec3(0, 0, 0));
 
     // Reload restores the saved transform (5,5,5) and the transform command
     // (remapped onto this entity by name). Undoing applies the before state.
     ASSERT_TRUE(SceneManager::LoadScene(kHistoryScene, W()));
-    t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
     EXPECT_EQ(t->position, glm::vec3(5, 5, 5));
 
     EXPECT_TRUE(UndoRedo::CanUndo());
     UndoRedo::Undo();
-    t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
     EXPECT_EQ(t->position, glm::vec3(0, 0, 0));
 
     UndoRedo::Redo();
-    t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id});
+    t = W().getComponentArchetype<ecs::TransformComponent>(id);
     ASSERT_NE(t, nullptr);
     EXPECT_EQ(t->position, glm::vec3(5, 5, 5));
     std::remove(kHistoryScene);
@@ -467,7 +467,7 @@ TEST(UndoRedoTest, EntityManagerDeleteIsUndoable) {
     UndoRedo::Undo();
     const ecs::EntityID restored = FindByName("DelUndoable");
     ASSERT_NE(restored, ecs::INVALID_ENTITY_ID);
-    auto* t = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{restored});
+    auto* t = W().getComponentArchetype<ecs::TransformComponent>(restored);
     ASSERT_NE(t, nullptr);
     EXPECT_EQ(t->position, glm::vec3(2, 0, 0));
 
@@ -490,4 +490,48 @@ TEST(UndoRedoTest, EntityManagerDuplicateIsUndoable) {
     EXPECT_FALSE(EntityManager::EntityExists(dup));
     EXPECT_TRUE(EntityManager::EntityExists(src));
     EXPECT_NE(FindByName("DupSrc"), ecs::INVALID_ENTITY_ID);
+}
+
+// ----------------------------------------------------------------------------
+// History enumeration (read-only UI stack)
+// ----------------------------------------------------------------------------
+
+TEST(UndoRedoTest, HistoryEnumeratesPastAndFuture) {
+    UndoRedo::Clear();
+    const ecs::EntityID a = MakeNamed("HistoryA");
+    ASSERT_NE(a, ecs::INVALID_ENTITY_ID);
+    UndoRedo::RecordCreate(a);
+
+    const ecs::EntityID b = MakeNamed("HistoryB");
+    ASSERT_NE(b, ecs::INVALID_ENTITY_ID);
+    UndoRedo::RecordCreate(b);
+
+    auto* t = W().getComponentArchetype<ecs::TransformComponent>(a);
+    ASSERT_NE(t, nullptr);
+    const ecs::TransformComponent before = *t;
+    UndoRedo::RecordTransformStart(a, before);
+    t->position = glm::vec3(3, 0, 0);
+    UndoRedo::RecordTransformEnd(a, *t);
+
+    ASSERT_TRUE(UndoRedo::CanUndo());
+    ASSERT_FALSE(UndoRedo::CanRedo());
+
+    // oldest -> newest; the bottom entry is the next Undo acts on.
+    auto hist = UndoRedo::UndoHistory();
+    ASSERT_EQ(hist.size(), 3u);
+    EXPECT_STREQ(hist[0].actionName(), "Create");
+    EXPECT_EQ(hist[0].entityName, "HistoryA");
+    EXPECT_STREQ(hist[1].actionName(), "Create");
+    EXPECT_EQ(hist[1].entityName, "HistoryB");
+    EXPECT_STREQ(hist[2].actionName(), "Modify");
+    EXPECT_EQ(hist[2].entityName, "HistoryA");
+    EXPECT_TRUE(UndoRedo::RedoHistory().empty());
+
+    UndoRedo::Undo();  // pops the Modify command
+    EXPECT_EQ(UndoRedo::UndoHistory().size(), 2u);
+    EXPECT_EQ(UndoRedo::RedoHistory().size(), 1u);
+
+    UndoRedo::Redo();  // pushes it back
+    EXPECT_EQ(UndoRedo::UndoHistory().size(), 3u);
+    EXPECT_TRUE(UndoRedo::RedoHistory().empty());
 }

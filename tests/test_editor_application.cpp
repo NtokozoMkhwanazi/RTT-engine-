@@ -144,6 +144,7 @@ TEST(EditorApplication, FollowCameraStaysBehindDuringTurnaround) {
         cin.isGrounded = cc.grounded;
         cin.characterForward =
             glm::vec3(-std::sin(cc.heading), 0.0f, -std::cos(cc.heading));
+        cin.targetIsAnimated = true;   // subject is the playable bot (animated)
         cin.animState = CameraState::RUN;
         cam.update(dt, cin, 16.0f / 9.0f);
     };
@@ -215,6 +216,7 @@ TEST(EditorApplication, FollowCameraTracksCorneringPath) {
         cin.isGrounded = cc.grounded;
         cin.characterForward =
             glm::vec3(-std::sin(cc.heading), 0.0f, -std::cos(cc.heading));
+        cin.targetIsAnimated = true;   // subject is the playable bot (animated)
         cin.animState = CameraState::RUN;
         cam.update(dt, cin, 16.0f / 9.0f);
     };

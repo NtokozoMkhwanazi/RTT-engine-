@@ -97,7 +97,7 @@ TEST(SceneManager, SaveLoadRoundTripRestoresLightEntity) {
         [&](ecs::EntityID id, ecs::TransformComponent&, ecs::NameComponent& n) {
             if (std::string(n.name) == "Point Light 7") {
                 found = true;
-                auto* l = world2.getComponentArchetype<ecs::LightComponent>(ecs::Entity{id});
+                auto* l = world2.getComponentArchetype<ecs::LightComponent>(id);
                 ASSERT_NE(l, nullptr) << "light component must be restored";
                 EXPECT_EQ(l->type, ecs::LightType::POINT);
                 EXPECT_NEAR(l->color.x, 1.0f, 1e-4f);
@@ -147,7 +147,7 @@ TEST(SceneManager, SaveLoadRoundTripRestoresModelPath) {
         [&](ecs::EntityID id, ecs::TransformComponent&, ecs::NameComponent& n) {
             if (std::string(n.name) == "Imported Bot") {
                 found = true;
-                auto* m = world2.getComponentArchetype<ecs::ModelComponent>(ecs::Entity{id});
+                auto* m = world2.getComponentArchetype<ecs::ModelComponent>(id);
                 ASSERT_NE(m, nullptr) << "model component must be restored";
                 EXPECT_TRUE(m->hasModelPath());
                 EXPECT_STREQ(m->getModelPath(), "assets/bot.fbx");

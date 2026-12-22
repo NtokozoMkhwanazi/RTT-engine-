@@ -43,13 +43,13 @@ ecs::EntityID MakeTransformEntity(const glm::vec3& pos = glm::vec3(0.0f)) {
 TEST(EntityManagerOps, DeleteEntityRemovesFromWorldAndArchetype) {
     const ecs::EntityID id = MakeTransformEntity(glm::vec3(1, 2, 3));
     ASSERT_TRUE(EntityManager::EntityExists(id));
-    ASSERT_NE(W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id}), nullptr);
+    ASSERT_NE(W().getComponentArchetype<ecs::TransformComponent>(id), nullptr);
 
     EntityManager::DeleteEntity(id);
 
     EXPECT_FALSE(EntityManager::EntityExists(id));
     // Archetype storage must be gone too, or render systems would keep drawing it.
-    EXPECT_EQ(W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{id}), nullptr);
+    EXPECT_EQ(W().getComponentArchetype<ecs::TransformComponent>(id), nullptr);
 }
 
 TEST(EntityManagerOps, DeleteEntityClearsSelection) {
@@ -101,12 +101,12 @@ TEST(EntityManagerOps, DuplicateMeshEntityCopiesTransformAndMesh) {
     ASSERT_NE(dup, src);
     EXPECT_TRUE(EntityManager::EntityExists(dup));
 
-    auto* dt = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{dup});
+    auto* dt = W().getComponentArchetype<ecs::TransformComponent>(dup);
     ASSERT_NE(dt, nullptr);
     EXPECT_EQ(dt->position, glm::vec3(6, 6, 7));  // offset by +1 X
     EXPECT_EQ(dt->scale, glm::vec3(2.0f));
 
-    auto* dm = W().getComponentArchetype<ecs::MeshComponent>(ecs::Entity{dup});
+    auto* dm = W().getComponentArchetype<ecs::MeshComponent>(dup);
     ASSERT_NE(dm, nullptr);
     EXPECT_EQ(dm->meshType, ecs::MeshType::Sphere);
     EXPECT_EQ(dm->color, glm::vec3(1.0f, 0.0f, 0.0f));
@@ -120,7 +120,7 @@ TEST(EntityManagerOps, DuplicateCopiesNameWithSuffix) {
     const ecs::EntityID dup = EntityManager::DuplicateEntity(src.id);
 
     ASSERT_NE(dup, ecs::INVALID_ENTITY_ID);
-    auto* dn = W().getComponentArchetype<ecs::NameComponent>(ecs::Entity{dup});
+    auto* dn = W().getComponentArchetype<ecs::NameComponent>(dup);
     ASSERT_NE(dn, nullptr);
     EXPECT_STREQ(dn->getName(), "Original_copy");
 }
@@ -170,12 +170,12 @@ TEST(EntityManagerOps, BlueprintCreateAndSpawnRoundTrip) {
     ASSERT_NE(spawned, ecs::INVALID_ENTITY_ID);
     ASSERT_TRUE(EntityManager::EntityExists(spawned));
 
-    auto* st = W().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{spawned});
+    auto* st = W().getComponentArchetype<ecs::TransformComponent>(spawned);
     ASSERT_NE(st, nullptr);
     EXPECT_EQ(st->position, glm::vec3(11, 0, 0));  // stored (10,0,0) + spawn offset (1,0,0)
     EXPECT_EQ(st->scale, glm::vec3(3.0f));
 
-    auto* sn = W().getComponentArchetype<ecs::NameComponent>(ecs::Entity{spawned});
+    auto* sn = W().getComponentArchetype<ecs::NameComponent>(spawned);
     ASSERT_NE(sn, nullptr);
     EXPECT_STREQ(sn->getName(), "TestMarker");
 }

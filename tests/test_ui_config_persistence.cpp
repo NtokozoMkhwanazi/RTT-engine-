@@ -170,3 +170,49 @@ TEST(UIConfigPersistence, OldFourLineFileKeepsDefaultPath) {
 
     std::remove(kCfg);
 }
+
+TEST(UIConfigPersistence, UIScaleRoundTrip) {
+    // The UI zoom/scale factor (0.5–2.0) must survive a save/load round-trip.
+    UIConfigCfgGuard guard;
+
+    std::remove(kCfg);
+    UIConfig::gGridSize = 20;
+    UIConfig::gGridSpacing = 1.0f;
+    UIConfig::gContentBrowserPath = "assets/";
+    UIConfig::gThemeMode = 0;
+    UIConfig::gUIScale = 1.5f;
+    UIConfig::SaveConfig(true, true);
+
+    // Reset everything, then restore from disk.
+    UIConfig::gUIScale = 0.5f;
+    bool outliner = false, details = false;
+    UIConfig::LoadConfig(&outliner, &details);
+
+    EXPECT_FLOAT_EQ(UIConfig::gUIScale, 1.5f);
+
+    std::remove(kCfg);
+}
+
+TEST(UIConfigPersistence, InvalidUIScaleIsClamped) {
+    // Out-of-range or garbage scale values must not corrupt the global;
+    // the current value is kept instead.
+    UIConfigCfgGuard guard;
+
+    std::remove(kCfg);
+    {
+        std::ofstream f(kCfg);
+        f << "20\n";
+        f << "1.0\n";
+        f << "1\n";
+        f << "1\n";
+        f << "assets/\n";
+        f << "0\n";
+        f << "99.0\n";   // out of range (> 2.0)
+    }
+    UIConfig::gUIScale = 1.2f;
+    UIConfig::LoadConfig(nullptr, nullptr);
+
+    EXPECT_FLOAT_EQ(UIConfig::gUIScale, 1.2f);
+
+    std::remove(kCfg);
+}

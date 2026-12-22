@@ -246,6 +246,12 @@ protected:
                 glfwDestroyWindow(s_window); s_window = nullptr;
                 glfwTerminate(); return false;
             }
+            // Brand-new context: shared program/texture handles cached by other
+            // suites belong to THEIR context, so drop the references (without
+            // deleting - they are not ours) and let this context rebuild them.
+            g_terrainShader = 0;
+            g_terrainBakeProgram = 0;
+            Terrain::ForgetTextureCache();
             return true;
         }();
         return ok;
@@ -253,6 +259,10 @@ protected:
 
     void SetUp() override {
         if (!ensureGL()) GTEST_SKIP() << "No OpenGL context available";
+        // A previous suite may have left a different context current (or none).
+        // Re-establish ours on every test so no GL call lands in another
+        // suite's context.
+        glfwMakeContextCurrent(s_window);
     }
 
     void TearDown() override {
@@ -261,6 +271,9 @@ protected:
         // own context instead of reusing handles that are invalid there.
         if (g_terrainShader != 0) { glDeleteProgram(g_terrainShader); g_terrainShader = 0; }
         if (g_terrainBakeProgram != 0) { glDeleteProgram(g_terrainBakeProgram); g_terrainBakeProgram = 0; }
+        // Textures loaded by this fixture's context are still valid here - free
+        // them so the next context does not inherit dangling cache entries.
+        Terrain::ClearTextureCache();
     }
 
     // Small config keeps tests fast while exercising the real pipeline.

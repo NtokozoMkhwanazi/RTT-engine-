@@ -5,9 +5,8 @@
  * solver that keeps character feet glued to the floor.  They catch the two
  * most common foot-IK artefacts:
  *
- *  1. **Stretch** — the ankle IK offset exceeds maxIKDistance, elongating the
- *     leg.  The solver clamps `offset = normalize(offset) * maxIKDistance`;
- *     these tests assert that invariant every frame.
+ *  1. **Stretch** — the ankle IK offset is non-zero, elongating the leg.
+ *     The leg chain is rigid: the ankle offset must be 0 every frame.
  *
  *  2. **Jitter** — the locked foot position or root position jumps suddenly
  *     between consecutive frames (e.g. at animation-loop seams or clip
@@ -25,6 +24,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <vector>
 #include <string>
+#include <memory>
 #include <cmath>
 #include <limits>
 
@@ -32,6 +32,8 @@
 #include "../animationSystem/Animation.h"
 #include "../boneSystem/Skeleton.h"
 #include "../animationSystem/AnimationTypes.h"
+#include "../motionMatching/FootPlantingSystem.h"
+#include "../motionMatching/MotionMatchingTypes.h"
 
 // ============================================================================
 // Bone layout
@@ -82,6 +84,10 @@ protected:
         skeleton->rootNode.boneIndex = BONE_ROOT;
         skeleton->rootNode.transform = glm::mat4(1.0f);
 
+        // Reserve before taking references: a later emplace_back() must not
+        // reallocate and invalidate the child references below.
+        skeleton->rootNode.children.reserve(2);
+
         auto& lf = skeleton->rootNode.children.emplace_back();
         lf.name      = "leftfoot";
         lf.boneIndex = BONE_LEFT_FOOT;
@@ -113,8 +119,6 @@ protected:
         s.floorHeight   = floorHeight;
         s.ikStrength    = 1.0f;
         s.footLockBlend = 0.8f;
-        s.ankleFKWeight = 0.5f;
-        s.maxIKDistance = 0.15f;       // standard leg-reach clamp
         s.footLockReleaseSpeed = 2.0f;
         s.leftFootBone  = BONE_LEFT_FOOT;
         s.rightFootBone = BONE_RIGHT_FOOT;
@@ -269,16 +273,13 @@ protected:
 };
 
 // ============================================================================
-// STRETCH TESTS — ankle IK offset must never exceed maxIKDistance
+// STRETCH TESTS — the leg chain is rigid: ankle IK offset must stay 0
 // ============================================================================
 
 /**
- * The foot IK solver clamps the ankle offset:
- *   offset = normalize(offset) * maxIKDistance
- * followed by:
- *   ankleOffset = offset * ikWeight
- * So |ankleOffset| <= maxIKDistance * ikStrength (strength=1 here).
- * This catches the "stretch" bug where the leg is pulled unrealistically far.
+ * The solver no longer translates the ankle. The target is clamped to the
+ * reachable sphere and the knee absorbs the distance. Any non-zero ankle
+ * offset would stretch the leg away from the shin, so it must be 0.
  */
 TEST_F(FootIKTest, AnkleOffsetNeverExceedsMaxDistance) {
     auto anim = CreateWalkAnimation(1.0f, 30.0f);
@@ -286,16 +287,15 @@ TEST_F(FootIKTest, AnkleOffsetNeverExceedsMaxDistance) {
     constexpr int   N  = 300;     // 5 seconds
     auto frames = RunLoop(anim.get(), dt, N, /*isMoving=*/true);
 
-    const float maxOffset = 0.15f;  // maxIKDistance * ikStrength(1.0)
     for (size_t i = 0; i < frames.size(); ++i) {
         const float lLen = glm::length(frames[i].leftAnkleOffset);
         const float rLen = glm::length(frames[i].rightAnkleOffset);
-        EXPECT_LE(lLen, maxOffset + 1e-5f)
+        EXPECT_NEAR(lLen, 0.0f, 1e-6f)
             << "Left ankle offset stretched at frame " << i
-            << ": |offset|=" << lLen << " > max=" << maxOffset;
-        EXPECT_LE(rLen, maxOffset + 1e-5f)
+            << ": |offset|=" << lLen;
+        EXPECT_NEAR(rLen, 0.0f, 1e-6f)
             << "Right ankle offset stretched at frame " << i
-            << ": |offset|=" << rLen << " > max=" << maxOffset;
+            << ": |offset|=" << rLen;
     }
 }
 
@@ -311,14 +311,13 @@ TEST_F(FootIKTest, AnkleOffsetNeverExceedsMaxDistance_HighSpeed) {
     constexpr int   N  = 300;
     auto frames = RunLoop(anim.get(), dt, N, /*isMoving=*/true);
 
-    const float maxOffset = 0.15f;
     for (size_t i = 0; i < frames.size(); ++i) {
         const float lLen = glm::length(frames[i].leftAnkleOffset);
         const float rLen = glm::length(frames[i].rightAnkleOffset);
-        EXPECT_LE(lLen, maxOffset + 1e-5f)
+        EXPECT_NEAR(lLen, 0.0f, 1e-6f)
             << "Left ankle offset stretched at 3x speed, frame " << i
             << ": |offset|=" << lLen;
-        EXPECT_LE(rLen, maxOffset + 1e-5f)
+        EXPECT_NEAR(rLen, 0.0f, 1e-6f)
             << "Right ankle offset stretched at 3x speed, frame " << i
             << ": |offset|=" << rLen;
     }
@@ -534,4 +533,378 @@ TEST_F(FootIKTest, NaNBonePositionsDoNotPropagateToIkOffsets) {
         << "Left ankle offset Z is NaN after NaN input";
     EXPECT_TRUE(std::isfinite(animator->rightFootIK.ankleOffset.x))
         << "Right ankle offset X is NaN after NaN input";
+}
+
+// ============================================================================
+// Terrain-contact regression tests
+// ============================================================================
+// The foot planters used to take a single flat floor height, so on a sloped
+// heightmap both feet planted at the capsule origin's Y and floated / sunk.
+// These cover (a) per-foot sampling in FootPlantingSystem and (b) the flat
+// floorHeight still being used by Animator's own FSM-path planter.
+// ============================================================================
+
+class FootTerrainContactTest : public ::testing::Test {
+protected:
+    Skeleton* skeleton{nullptr};
+
+    void SetUp() override {
+        skeleton = new Skeleton();
+        skeleton->boneMapping["leftfoot"]  = BONE_LEFT_FOOT;
+        skeleton->boneMapping["rightfoot"] = BONE_RIGHT_FOOT;
+        skeleton->bones.resize(3);
+        for (int i = 0; i < 3; ++i) skeleton->bones[i].id = i;
+        skeleton->rootBoneIndex = BONE_ROOT;
+    }
+
+    void TearDown() override { delete skeleton; }
+};
+
+/**
+ * Each foot must plant at the terrain height sampled at ITS OWN (x, z), not at
+ * a shared floor height. A sloped surface gives the two feet different ground
+ * heights, so a single flat height necessarily gets at least one foot wrong.
+ */
+TEST_F(FootTerrainContactTest, EachFootPlantsAtItsOwnTerrainHeight) {
+    auto terrain = [](float x, float z) { return 0.25f * x - 0.10f * z; };
+
+    FootPlantingSystem planting;
+    planting.Initialize(skeleton);
+
+    MotionMatchingConfig cfg;
+    cfg.footPlantedHeightThreshold = 0.1f;
+
+    glm::vec3 leftPos(-1.0f, 0.0f, 0.6f);
+    glm::vec3 rightPos(1.0f, 0.0f, -0.4f);
+    const float leftGroundY  = terrain(leftPos.x, leftPos.z);
+    const float rightGroundY = terrain(rightPos.x, rightPos.z);
+    ASSERT_GT(std::fabs(leftGroundY - rightGroundY), 0.1f)
+        << "test needs a slope that separates the two feet";
+    leftPos.y  = leftGroundY;
+    rightPos.y = rightGroundY;
+
+    const float dt = 1.0f / 60.0f;
+    for (int i = 0; i < 10; ++i) {
+        planting.Update(leftPos, rightPos, glm::vec3(0.0f), glm::vec3(0.0f),
+                        leftGroundY, rightGroundY, cfg, dt);
+    }
+
+    EXPECT_TRUE(planting.IsLeftFootPlanted());
+    EXPECT_TRUE(planting.IsRightFootPlanted());
+    EXPECT_NEAR(planting.GetLeftFootPosition().y,  leftGroundY,  1e-3f);
+    EXPECT_NEAR(planting.GetRightFootPosition().y, rightGroundY, 1e-3f);
+    EXPECT_NEAR(planting.GetLeftFootDebug().contactError,  0.0f, 1e-3f);
+    EXPECT_NEAR(planting.GetRightFootDebug().contactError, 0.0f, 1e-3f);
+
+    // plantTimer must advance while locked (GetIKTarget gates on it). The foot
+    // locked on frame 0, so only the following 9 frames accumulate time.
+    EXPECT_GT(planting.GetLeftFootDebug().plantTimer, 0.0f);
+    EXPECT_NEAR(planting.GetLeftFootDebug().plantTimer, 9.0f * dt, 1e-3f);
+}
+
+/**
+ * If the terrain under a locked (stationary) foot moves, the anchor must follow
+ * it instead of staying frozen at the height it planted at.
+ */
+TEST_F(FootTerrainContactTest, LockedAnchorTracksChangingTerrain) {
+    float surfaceY = 0.0f;
+    auto terrain = [&surfaceY](float, float) { return surfaceY; };
+
+    FootPlantingSystem planting;
+    planting.Initialize(skeleton);
+
+    MotionMatchingConfig cfg;
+    cfg.footPlantedHeightThreshold = 0.1f;
+    const float dt = 1.0f / 60.0f;
+
+    glm::vec3 leftPos(-0.2f, 0.0f, 0.0f);
+    glm::vec3 rightPos(0.2f, 0.0f, 0.0f);
+
+    for (int i = 0; i < 10; ++i) {
+        planting.Update(leftPos, rightPos, glm::vec3(0.0f), glm::vec3(0.0f),
+                        terrain(leftPos.x, leftPos.z),
+                        terrain(rightPos.x, rightPos.z), cfg, dt);
+    }
+    ASSERT_TRUE(planting.IsLeftFootPlanted());
+
+    // Terrain rises under the planted feet while they stay put.
+    surfaceY = 0.20f;
+    leftPos.y = surfaceY;
+    rightPos.y = surfaceY;
+    for (int i = 0; i < 60; ++i) {
+        planting.Update(leftPos, rightPos, glm::vec3(0.0f), glm::vec3(0.0f),
+                        terrain(leftPos.x, leftPos.z),
+                        terrain(rightPos.x, rightPos.z), cfg, dt);
+        ASSERT_TRUE(planting.IsLeftFootPlanted()) << "foot released while sliding along terrain";
+    }
+
+    EXPECT_NEAR(planting.GetLeftFootPosition().y,  0.20f, 1e-2f);
+    EXPECT_NEAR(planting.GetRightFootPosition().y, 0.20f, 1e-2f);
+    EXPECT_NEAR(planting.GetLeftFootDebug().contactError, 0.0f, 1e-2f);
+}
+
+/**
+ * Animator's own (FSM) planter must use the heightmap too: a plant target at
+ * the flat floorHeight leaves the foot floating on terrain that sits below it.
+ */
+TEST_F(FootIKTest, FsmPlantUsesTerrainHeightUnderFoot) {
+    const float terrainY = -0.09f;   // inside the near-floor band, != floorHeight
+    animator->SetTerrainHeightFn([terrainY](float, float) { return terrainY; });
+    animator->SetFloorHeight(0.0f);
+
+    auto anim = CreateWalkAnimation(1.0f, 30.0f);
+    constexpr float dt = 1.0f / 60.0f;
+    animator->Play(anim.get());
+
+    bool anyPlanted = false;
+    for (int i = 0; i < 120 && !anyPlanted; ++i) {
+        animator->Update(dt);
+        animator->UpdateFootIK(dt, glm::mat4(1.0f), /*isMoving=*/false);
+        anyPlanted = animator->leftFootIK.isLocked || animator->rightFootIK.isLocked;
+    }
+    ASSERT_TRUE(anyPlanted) << "no foot ever locked; cannot verify plant height";
+
+    if (animator->leftFootIK.isLocked) {
+        EXPECT_NEAR(animator->leftFootIK.targetPosition.y, terrainY, 1e-3f)
+            << "left plant target ignored the terrain height";
+    }
+    if (animator->rightFootIK.isLocked) {
+        EXPECT_NEAR(animator->rightFootIK.targetPosition.y, terrainY, 1e-3f)
+            << "right plant target ignored the terrain height";
+    }
+}
+
+// ============================================================================
+// Slow-gait lag regression tests
+// ============================================================================
+// SolveLegIK's rest-state damping (10 Hz) was applied at every speed. Because
+// the correction is drawn in the same frame it is solved while the residual
+// ankle offset is applied unfiltered, that filter made the leg trail the target
+// by several frames at walk/jog pace — the reported "stretched / one frame late
+// from the pelvis down" look that never appeared at run speed. The damping must
+// be a standstill-only effect.
+// ============================================================================
+
+class LegIKSlowGaitTest : public ::testing::Test {
+protected:
+    static constexpr int HIP = 1, KNEE = 2, ANKLE = 3;
+    Skeleton* skeleton{nullptr};
+    Animator* animator{nullptr};
+    std::shared_ptr<Animation> staticClip;  // Animator::Play stores a raw pointer
+    Animator::FootIKSettings settings{};
+
+    void SetUp() override {
+        skeleton = new Skeleton();
+        skeleton->bones.resize(4);
+        for (int i = 0; i < 4; ++i) skeleton->bones[i].id = i;
+        skeleton->rootBoneIndex = 0;
+        skeleton->boneMapping["root"]  = 0;
+        skeleton->boneMapping["hip"]   = HIP;
+        skeleton->boneMapping["knee"]  = KNEE;
+        skeleton->boneMapping["ankle"] = ANKLE;
+
+        skeleton->rootNode.name      = "root";
+        skeleton->rootNode.boneIndex = 0;
+        skeleton->rootNode.transform = glm::mat4(1.0f);
+
+        auto addChild = [](AssimpNodeData& parent, const char* name, int idx,
+                           const glm::vec3& offset) {
+            auto& n = parent.children.emplace_back();
+            n.name      = name;
+            n.boneIndex = idx;
+            n.transform = glm::translate(glm::mat4(1.0f), offset);
+        };
+        // Straight leg: thigh 0.50 m, shin 0.45 m (0.95 m total reach).
+        addChild(skeleton->rootNode, "hip",   HIP,   glm::vec3(0.0f, 1.00f, 0.0f));
+        addChild(skeleton->rootNode.children[0], "knee",  KNEE,  glm::vec3(0.0f, -0.50f, 0.0f));
+        addChild(skeleton->rootNode.children[0].children[0], "ankle", ANKLE, glm::vec3(0.0f, -0.45f, 0.0f));
+
+        animator = new Animator(skeleton);
+
+        settings.enabled        = true;
+        settings.floorHeight    = 0.0f;
+        settings.ikStrength     = 1.0f;
+        settings.leftUpLegBone  = HIP;
+        settings.leftLegBone    = KNEE;
+        settings.leftFootBone   = ANKLE;
+        settings.restDampingEnabled = true;
+        animator->SetFootIKSettings(settings);
+        animator->SetIKWorldScale(1.0f);
+
+        // Static clip so Update() populates the raw reference bone matrices
+        // that SolveLegIK reads for its local-frame conversion. Keep it alive
+        // for the life of the fixture: Play() stores a raw pointer.
+        staticClip = std::make_shared<Animation>("Static", 1.0f, 30.0f);
+        auto anim = staticClip;
+        // Bone positions live in the clip's track data (the node transforms are
+        // only the bind pose), so the offsets have to be repeated here.
+        const std::vector<std::pair<const char*, glm::vec3>> tracks = {
+            {"root",  glm::vec3(0.0f, 0.0f, 0.0f)},
+            {"hip",   glm::vec3(0.0f, 1.00f, 0.0f)},
+            {"knee",  glm::vec3(0.0f, -0.50f, 0.0f)},
+            {"ankle", glm::vec3(0.0f, -0.45f, 0.0f)},
+        };
+        for (const auto& [name, offset] : tracks) {
+            BoneAnimation b;
+            b.boneName       = name;
+            b.positionTimes  = {0.0, 1.0};
+            b.positionValues = {offset, offset};
+            b.rotationTimes  = {0.0, 1.0};
+            b.rotationValues = {glm::quat(1, 0, 0, 0), glm::quat(1, 0, 0, 0)};
+            b.scaleTimes     = {0.0, 1.0};
+            b.scaleValues    = {glm::vec3(1.0f), glm::vec3(1.0f)};
+            anim->AddBoneAnimation(b);
+        }
+        animator->Play(anim.get());
+        animator->Update(1.0f / 60.0f);
+    }
+
+    void TearDown() override {
+        delete animator;
+        delete skeleton;
+    }
+
+    // Solve the same reachable target with and without the rest-damping filter.
+    // `speed` is published exactly as MotionMatcher / UpdateFootIK do.
+    glm::quat Solve(float speed, bool restDamping) {
+        Animator::FootIKSettings s = settings;
+        s.restDampingEnabled = restDamping;
+        animator->SetFootIKSettings(s);
+        animator->ResetLegIKDamping(true);
+        animator->SetLegIKMotionSpeed(speed);
+
+        glm::mat4 thigh(1.0f), shin(1.0f);
+        glm::vec3 ankleOffset(0.0f), ankleEnd(0.0f), kneeEnd(0.0f);
+        // Foot lifted 12 cm and 10 cm forward of the straight-down pose: an
+        // easily reachable target that still needs a real knee bend.
+        const glm::vec3 target(0.0f, 0.10f, 0.10f);
+        EXPECT_TRUE(animator->SolveLegIK(HIP, KNEE, ANKLE, glm::mat4(1.0f), target,
+                                        thigh, shin, ankleOffset, ankleEnd, kneeEnd));
+        return glm::quat_cast(thigh);
+    }
+};
+
+// While walking, the solved correction must reach the pose unfiltered: a lagged
+// thigh rotation is what made the leg look stretched (the ankle offset covers
+// the shortfall that the late rotation left behind).
+TEST_F(LegIKSlowGaitTest, WalkSpeedSolveIsNotLowPassed) {
+    const glm::quat reference = Solve(1.5f, /*restDamping=*/false);
+    const glm::quat walking   = Solve(1.5f, /*restDamping=*/true);
+
+    const float deltaDeg = glm::degrees(glm::angle(walking * glm::inverse(reference)));
+    EXPECT_LT(deltaDeg, 0.1f)
+        << "walk-pace solve was filtered; the leg lags the target by " << deltaDeg << " deg";
+}
+
+// At a true standstill the filter must still run (it exists to hide sub-degree
+// chatter from the ground-normal sampling).
+TEST_F(LegIKSlowGaitTest, StandstillSolveIsStillDamped) {
+    const glm::quat reference = Solve(0.0f, /*restDamping=*/false);
+    const glm::quat standing  = Solve(0.0f, /*restDamping=*/true);
+
+    const float deltaDeg = glm::degrees(glm::angle(standing * glm::inverse(reference)));
+    EXPECT_GT(deltaDeg, 1.0f)
+        << "standstill damping was removed; idle chatter would return";
+}
+
+// The gate must be speed driven, not lock-weight driven: any non-trivial speed
+// is already past the standstill band.
+TEST_F(LegIKSlowGaitTest, JogSpeedSolveIsNotLowPassed) {
+    const glm::quat reference = Solve(3.0f, /*restDamping=*/false);
+    const glm::quat jogging   = Solve(3.0f, /*restDamping=*/true);
+
+    const float deltaDeg = glm::degrees(glm::angle(jogging * glm::inverse(reference)));
+    EXPECT_LT(deltaDeg, 0.1f);
+}
+
+// ============================================================================
+// LOCK OWNERSHIP TESTS — UpdateFootIK releases, idle anchors and profile slot
+// ============================================================================
+
+// A locked foot whose anchor is unreachable (hip -> anchor farther than
+// leg * overStrideReachFactor + pelvis drop cap + margin) must be released.
+// The animated foot stays on the ground at its locked spot, so the
+// discontinuity and lift releases do not fire: only the over-stride gate can
+// drop the stale lock.
+TEST_F(LegIKSlowGaitTest, UnreachableAnchorIsReleased) {
+    const float dt = 1.0f / 60.0f;
+    for (int i = 0; i < 20; ++i) {
+        animator->Update(dt);
+        animator->UpdateFootIK(dt, glm::mat4(1.0f), /*isMoving=*/false);
+    }
+    ASSERT_TRUE(animator->leftFootIK.isLocked) << "foot did not lock on the static clip";
+    ASSERT_TRUE(animator->leftFootIK.overStrideArmed) << "over-stride release not armed after lock";
+
+    // Anchor 1.5 m from the hip: well past reach (0.95 m) + drop cap (0.12 m).
+    animator->leftFootIK.targetPosition = glm::vec3(1.5f, 0.05f, 0.0f);
+    animator->Update(dt);
+    animator->UpdateFootIK(dt, glm::mat4(1.0f), /*isMoving=*/false);
+
+    EXPECT_FALSE(animator->leftFootIK.isLocked)
+        << "a locked foot with an unreachable anchor must be released";
+    EXPECT_FLOAT_EQ(animator->leftFootIK.lockWeight, 0.0f);
+    EXPECT_EQ(animator->leftFootIK.contactConfirm, 0);
+}
+
+// Idle stability: on a still pose the locked anchor must not move and the
+// lock must not toggle. Anchors are fixed at lock time (only the terrain
+// height tracks under a locked foot), so no anchor low-pass is needed.
+TEST_F(LegIKSlowGaitTest, IdleLockedAnchorStaysFixed) {
+    const float dt = 1.0f / 60.0f;
+    for (int i = 0; i < 20; ++i) {
+        animator->Update(dt);
+        animator->UpdateFootIK(dt, glm::mat4(1.0f), /*isMoving=*/false);
+    }
+    ASSERT_TRUE(animator->leftFootIK.isLocked) << "foot did not lock on the static clip";
+    const glm::vec3 anchor0 = animator->leftFootIK.targetPosition;
+    const glm::vec3 locked0 = animator->leftFootIK.lockedPosition;
+
+    for (int i = 0; i < 120; ++i) {
+        animator->Update(dt);
+        animator->UpdateFootIK(dt, glm::mat4(1.0f), /*isMoving=*/false);
+        ASSERT_TRUE(animator->leftFootIK.isLocked) << "idle lock toggled at frame " << i;
+    }
+    EXPECT_NEAR(glm::length(animator->leftFootIK.targetPosition - anchor0), 0.0f, 1e-6f)
+        << "idle anchor drifted; the locked foot would sway";
+    EXPECT_NEAR(glm::length(animator->leftFootIK.lockedPosition - locked0), 0.0f, 1e-6f);
+    EXPECT_FLOAT_EQ(animator->leftFootIK.lockWeight, 1.0f);
+}
+
+// The profile ring holds ONE sample per frame, and it is the final (post-IK)
+// sample: RevalidateIK replaces the placeholder written during Update. The
+// saved knee angle must equal the final debug profile knee, not the raw pose.
+TEST_F(LegIKSlowGaitTest, ProfileSampleIsFinalPoseOncePerFrame) {
+    const float dt = 1.0f / 60.0f;
+    for (int i = 0; i < 20; ++i) {
+        animator->Update(dt);
+        animator->UpdateFootIK(dt, glm::mat4(1.0f), /*isMoving=*/false);
+        animator->RevalidateIK();
+    }
+    ASSERT_TRUE(animator->leftFootIK.isLocked) << "foot did not lock on the static clip";
+
+    // Reachable anchor away from the raw ankle: the solve bends the knee, so
+    // the raw pose (straight leg, ~180 deg) differs from the final pose.
+    animator->leftFootIK.targetPosition = glm::vec3(0.0f, 0.10f, 0.10f);
+    animator->ResetDebugProfile();
+
+    animator->Update(dt);
+    animator->UpdateFootIK(dt, glm::mat4(1.0f), /*isMoving=*/false);
+    animator->RevalidateIK();
+
+    EXPECT_EQ(animator->GetProfileSampleCount(), 1)
+        << "exactly one profile sample per frame (RevalidateIK must replace the Update slot)";
+    const auto samples = animator->GetProfileSamples(0.0f);
+    ASSERT_EQ(samples.size(), 1u);
+    const auto& s = samples.front();
+    const auto& prof = animator->GetDebugProfile();
+
+    ASSERT_TRUE(prof.leftLeg.valid);
+    EXPECT_FLOAT_EQ(s.lKneeDeg, prof.leftLeg.kneeDeg)
+        << "saved sample is not the final pose";
+    EXPECT_LT(s.lKneeDeg, 179.0f)
+        << "final pose was not applied before the profile capture";
+    EXPECT_FLOAT_EQ(s.lLocked, prof.leftLeg.locked);
+    EXPECT_TRUE(s.lLocked);
+    EXPECT_FLOAT_EQ(s.lAnkleOffsetM, 0.0f);
+    EXPECT_FLOAT_EQ(s.rAnkleOffsetM, 0.0f);
 }

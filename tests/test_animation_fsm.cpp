@@ -11,6 +11,12 @@
 #include <functional>
 
 // Mock Animation structure for testing
+// Mock types live in an anonymous namespace so their names cannot collide
+// with engine types (AnimationState / CharacterInput / AnimationStateToString)
+// at link time. A global collision previously made the engine CharacterInput
+// constructor write past the test-local object.
+namespace {
+
 struct MockAnimation {
     std::string name;
     float duration;
@@ -137,6 +143,8 @@ protected:
         fsm = AnimationFSM();
     }
 };
+
+} // namespace
 
 /**
  * Test: Initial State

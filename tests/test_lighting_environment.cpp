@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 #include <glm/glm.hpp>
 #include <cmath>
+#include <filesystem>
 
 #include "lighting/LightingEnvironment.h"
 #include "lighting/CVar.h"
@@ -116,4 +117,64 @@ TEST(LightingEnvTemporal, Vec3SunDirectionFadesAndStaysNormalized) {
     EXPECT_FLOAT_EQ(glm::length(env.sunDirection), 1.0f);
 
     snap.restore();
+}
+
+// Artists edit lighting via the World Settings atmosphere panel (writes the
+// LightingEnvironment::Instance() LIVE fields) and hit "Save cvars.ini",
+// which calls syncCvarsFromLive() -> CVar::saveToFile(). This pins the bridge:
+// it must write the live values under the EXACT keys applyCvars() reads, so a
+// reload of config/cvars.ini recovers the artist's look. Uses a temp file so
+// the shipped cvars.ini is never touched. Runs last (after the CVarSnapshot
+// tests) since it mutates 14 shared singleton cvars.
+TEST(LightingEnvTemporal, SyncCvarsFromLivePersistsEditedValues) {
+    LightingEnvironment env;
+    env.sunDirection = glm::vec3(0.5f, 1.0f, 0.3f);
+    env.sunColor = glm::vec3(1.0f, 0.8f, 0.6f);
+    env.sunIntensity = 7.5f;
+    env.skyLightColor = glm::vec3(0.1f, 0.2f, 0.3f);
+    env.skyLightStrength = 0.25f;
+    env.groundBounce = glm::vec3(0.12f, 0.09f, 0.06f);
+    env.fogZenith = glm::vec3(0.33f, 0.44f, 0.55f);
+    env.ambientStrength = 0.42f;
+    env.fogEnabled = false;
+    env.fogHorizon = glm::vec3(0.1f, 0.1f, 0.1f);
+    env.fogNear = 200.0f;
+    env.fogFar = 1234.0f;
+    env.fogHeight = 12.0f;
+    env.fogHeightFalloff = 0.05f;
+    env.fogMaxOpacity = 0.8f;
+    env.detailNormalStrength = 0.9f;
+
+    env.syncCvarsFromLive();
+
+    const std::string tmp = "cvar_sync_test.ini";
+    CVar::Instance().saveToFile(tmp);
+    ASSERT_TRUE(std::filesystem::exists(tmp));
+    CVar::Instance().loadFromFile(tmp);
+
+    auto expectVec3 = [&](const std::string& k, const glm::vec3& v) {
+        glm::vec3 got = CVar::Instance().getVec3(k, glm::vec3(1.0f, 0.0f, 0.0f));
+        EXPECT_FLOAT_EQ(got.x, v.x);
+        EXPECT_FLOAT_EQ(got.y, v.y);
+        EXPECT_FLOAT_EQ(got.z, v.z);
+    };
+    expectVec3("sun_direction",          env.sunDirection);
+    expectVec3("sun_color",              env.sunColor);
+    expectVec3("sky_light_color",        env.skyLightColor);
+    expectVec3("ground_bounce",          env.groundBounce);
+    expectVec3("fog_horizon",            env.fogHorizon);
+    expectVec3("fog_zenith",             env.fogZenith);
+    EXPECT_FLOAT_EQ(CVar::Instance().getFloat("sun_intensity",          0), env.sunIntensity);
+    EXPECT_FLOAT_EQ(CVar::Instance().getFloat("ambient_strength",        0), env.ambientStrength);
+    EXPECT_FLOAT_EQ(CVar::Instance().getFloat("sky_light_strength",      0), env.skyLightStrength);
+    EXPECT_FLOAT_EQ(CVar::Instance().getFloat("fog_near",                0), env.fogNear);
+    EXPECT_FLOAT_EQ(CVar::Instance().getFloat("fog_far",                 0), env.fogFar);
+    EXPECT_FLOAT_EQ(CVar::Instance().getFloat("fog_height",              0), env.fogHeight);
+    EXPECT_FLOAT_EQ(CVar::Instance().getFloat("fog_height_falloff",      0), env.fogHeightFalloff);
+    EXPECT_FLOAT_EQ(CVar::Instance().getFloat("fog_max_opacity",         0), env.fogMaxOpacity);
+    EXPECT_FLOAT_EQ(CVar::Instance().getFloat("detail_normal_strength",  0), env.detailNormalStrength);
+    EXPECT_EQ(CVar::Instance().getString("fog_enabled", "x"), "false");
+
+    std::filesystem::remove(tmp);
+    std::cout << "[CVarSync] live->cvars->file->reloaded round-trip OK\n";
 }

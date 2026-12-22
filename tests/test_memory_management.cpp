@@ -337,7 +337,7 @@ TEST_F(MemoryManagementTest, MemoryPool_Deallocate) {
 /**
  * Test 17: Memory Pool Create/Destory
  */
-TEST_F(MemoryManagementTest, DISABLED_MemoryPool_CreateDestroy) {
+TEST_F(MemoryManagementTest, MemoryPool_CreateDestroy) {
     MemoryPool<std::string> pool(10);
     
     std::string* str = pool.create("Hello");
@@ -349,10 +349,10 @@ TEST_F(MemoryManagementTest, DISABLED_MemoryPool_CreateDestroy) {
 }
 
 /**
- * Test 18: Memory Pool Auto-Grow - DISABLED (needs fix)
- * TODO: Fix MemoryPool grow() function to properly allocate memory
+ * Test 18: Memory Pool Auto-Grow
+ * grow() now uses a stride that covers Block* + T and stays aligned.
  */
-TEST_F(MemoryManagementTest, DISABLED_MemoryPool_AutoGrow) {
+TEST_F(MemoryManagementTest, MemoryPool_AutoGrow) {
     MemoryPool<int> pool(10);  // Start with 10
     
     // Allocate more than initial capacity

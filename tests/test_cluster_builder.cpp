@@ -304,8 +304,8 @@ TEST(ClusterGPU, GPUClusterCommandMatchesIndirectCommand) {
 }
 
 TEST(ClusterGPU, GPUClusterBoundsLayout) {
-    // Must match GLSL ClusterBounds (3 × vec4 = 48 bytes, std140)
-    EXPECT_EQ(sizeof(GPUClusterBounds), 48u);
+    // Must match GLSL ClusterBounds (4 × vec4 = 64 bytes, cache-line aligned)
+    EXPECT_EQ(sizeof(GPUClusterBounds), 64u);
 
     GPUClusterBounds b{};
     b.sphereCenterRadius = glm::vec4(1.0f, 2.0f, 3.0f, 5.0f);
@@ -321,11 +321,11 @@ TEST(ClusterGPU, GPUClusterBoundsLayout) {
 // =========================================================================
 TEST(ClusterShaders, SPIRVCompiles) {
     // cluster_cull.comp must compile to valid SPIR-V
-    int rc1 = std::system("glslc rhi/shaders/cluster_cull.comp -o /tmp/_t_cluster.spv 2>/dev/null");
+    int rc1 = std::system("glslc --target-env=vulkan1.3 rhi/shaders/cluster_cull.comp -o /tmp/_t_cluster.spv 2>/dev/null");
     EXPECT_EQ(rc1, 0) << "cluster_cull.comp failed to compile with glslc";
 
     // nanite_lod.comp must compile to valid SPIR-V
-    int rc2 = std::system("glslc rhi/shaders/nanite_lod.comp -o /tmp/_t_lod.spv 2>/dev/null");
+    int rc2 = std::system("glslc --target-env=vulkan1.3 rhi/shaders/nanite_lod.comp -o /tmp/_t_lod.spv 2>/dev/null");
     EXPECT_EQ(rc2, 0) << "nanite_lod.comp failed to compile with glslc";
 }
 

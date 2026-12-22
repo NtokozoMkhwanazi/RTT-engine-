@@ -1053,8 +1053,14 @@ TEST_F(CameraSystemTest, Smoothing_FrameRateIndependent) {
  */
 TEST_F(CameraSystemTest, OrientBehind_BotTurnaround) {
     camera.config.orientToCharacterForward = true;
+    input.targetIsAnimated = true;   // the subject is a bot (animated character)
     input.characterPosition = glm::vec3(0.0f, 0.0f, 0.0f);
     input.animState = CameraState::RUN;
+    // The bot "walks toward / past the camera" (see test header): auto-orient-to-
+    // forward (ThirdPersonCamera.h:154) is gated on moveMagnitude > 0.1f BY
+    // DESIGN (idle bots don't snap the camera). Seed it >0.1 so the feature under
+    // test actually runs instead of being short-circuited.
+    input.moveMagnitude = 1.0f;
     const float aspect = 16.0f / 9.0f;
     const float dt = 1.0f / 60.0f;
 
@@ -1071,9 +1077,11 @@ TEST_F(CameraSystemTest, OrientBehind_BotTurnaround) {
     input.characterForward = glm::vec3(0.0f, 0.0f, 1.0f);
     for (int i = 0; i < 180; ++i) camera.update(dt, input, aspect);
     EXPECT_LT(camera.position.z, -0.5f)
-        << "Camera must re-orient behind a bot now facing +Z";
+        << "Camera must re-orient behind a bot now facing +Z"
+        << " [z=" << camera.position.z << " yaw=" << camera.yaw << "]";
     EXPECT_LT(camera.position.z, -3.0f)
-        << "Camera should reach the follow distance behind the turned bot";
+        << "Camera should reach the follow distance behind the turned bot"
+        << " [z=" << camera.position.z << " yaw=" << camera.yaw << "]";
 }
 
 /**

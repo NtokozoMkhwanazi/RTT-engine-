@@ -336,18 +336,16 @@ TEST_F(AnimationTest, Crossfade_SmoothTransition) {
 /**
  * Test: Two-bone knee/leg IK must NOT stretch the leg.
  *
- * SolveLegIK computes a residual ankle translate so the foot reaches the
- * (floor) target. When the target is beyond the leg's (L1+L2) reach, the old
- * code yanked the ankle down UNCLAMPED - the fully-extended leg got dragged
- * past its joint limit, visually STRETCHING the leg and making the foot
- * "plant / twitch" mid-stride. The ankle offset is now clamped to
- * FootIKSettings::maxIKDistance so the leg extends to its max reach instead of
- * elastically stretching. Regression guard for "knees stretch the legs".
+ * SolveLegIK used to translate the ankle to the target when the target was
+ * beyond the leg's (L1+L2) reach: the fully-extended leg got dragged past its
+ * joint limit and the leg visibly stretched. The chain is now rigid: the
+ * target is clamped to the reachable sphere, the drawn knee stays inside the
+ * clamp band, and the ankle offset is always zero. Regression guard for
+ * "knees stretch the legs".
  */
 TEST_F(AnimationTest, SolveLegIK_DoesNotStretchBeyondMaxDistance) {
     Animator anim(nullptr);
     anim.SetIKWorldScale(1.0f);
-    anim.footIKSettings.maxIKDistance = 0.15f;
     anim.footIKSettings.kneeBendWeight = 1.0f;
     anim.footIKSettings.ikKneeClampDeg = 175.0f;
 
@@ -361,7 +359,14 @@ TEST_F(AnimationTest, SolveLegIK_DoesNotStretchBeyondMaxDistance) {
     glm::mat4 tHip   = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 1.0f, 0.0f));
     glm::mat4 tKnee  = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.5f, 0.0f));
     glm::mat4 tAnkle = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 0.0f));
-    anim.globalBoneMatrices = { tHip, tKnee, tAnkle };
+    anim.globalBoneMatrices      = { tHip, tKnee, tAnkle };
+    // Step B (forAnime.txt): SolveLegIK reads the NO-IK clean-reference transforms
+    // from rawGlobalBoneMatrices (captured during evaluateBoneMatrices' clean pass).
+    // This is a direct-call unit test that bypasses evaluateBoneMatrices, so seed
+    // the reference explicitly — for a leg with no prior-frame IK the clean
+    // reference equals the input animated transforms (prevents an
+    // out-of-bounds/null deref in the Step-B local->world conversion).
+    anim.rawGlobalBoneMatrices  = { tHip, tKnee, tAnkle };
     anim.currBoneWorldPos   = { glm::vec3(0.0f, 1.0f, 0.0f),
                                 glm::vec3(0.0f, 0.5f, 0.0f),
                                 glm::vec3(0.0f, 0.0f, 0.0f) };
@@ -371,19 +376,18 @@ TEST_F(AnimationTest, SolveLegIK_DoesNotStretchBeyondMaxDistance) {
     glm::vec3 ankleOff(0.0f), ankleEnd(0.0f), kneeEnd(0.0f);
 
     // (1) Unreachable target: foot wants to be 0.5m BELOW the ankle - 0.5m
-    // past the leg's 1.0m reach. The ankle offset must be clamped to
-    // maxIKDistance (NOT 0.5m -> no stretch).
+    // past the leg's 1.0m reach. The leg chain is rigid: no ankle translate.
     ASSERT_TRUE(anim.SolveLegIK(THIGH, SHIN, ANKLE, model,
                                 glm::vec3(0.0f, -0.5f, 0.0f),
                                 thighRot, shinRot, ankleOff, ankleEnd, kneeEnd));
-    EXPECT_LE(glm::length(ankleOff), anim.footIKSettings.maxIKDistance + 1e-4f)
-        << "unreachable foot must not stretch the leg past maxIKDistance";
+    EXPECT_NEAR(glm::length(ankleOff), 0.0f, 1e-6f)
+        << "unreachable foot must not translate the ankle off the shin";
 
     // (2) Reachable target (at the ankle itself): no ankle translate needed.
     ASSERT_TRUE(anim.SolveLegIK(THIGH, SHIN, ANKLE, model,
                                 glm::vec3(0.0f, 0.0f, 0.0f),
                                 thighRot, shinRot, ankleOff, ankleEnd, kneeEnd));
-    EXPECT_LE(glm::length(ankleOff), anim.footIKSettings.maxIKDistance + 1e-4f)
+    EXPECT_NEAR(glm::length(ankleOff), 0.0f, 1e-6f)
         << "reachable foot must not need ankle translation";
 
     // (3) Knee never hyperextends/fully locks straight: the two-bone clamp
@@ -402,6 +406,203 @@ TEST_F(AnimationTest, SolveLegIK_DoesNotStretchBeyondMaxDistance) {
         EXPECT_GT(kneeAngDeg, 0.0f)
             << "knee angle must be valid (no degenerate/NaN solve)";
     }
+}
+
+/**
+ * RIGID LEG CONTRACT. SolveLegIK never emits an ankle translation. The ankle
+ * bone stays on the shin (|knee->ankle| == L2) and the leg clamps to its
+ * reachable sphere + knee band instead of stretching toward a far target.
+ * Regression guard for "legs stretch".
+ */
+/**
+ * KNEE BAND WITH UNEVEN BONES. The old knee clamp limited the hip angle of the
+ * leg triangle; with a short thigh and a long shin the shin was still aimed at
+ * the far target, so the DRAWN knee reached ~177 deg (past the 175 clamp, up
+ * toward the 180 lock). The solver must bound the drawn knee angle itself.
+ */
+TEST_F(AnimationTest, SolveLegIK_KneeBandHoldsWithUnevenBones) {
+    Animator anim(nullptr);
+    anim.SetIKWorldScale(1.0f);
+    anim.footIKSettings.kneeBendWeight = 1.0f;
+    anim.footIKSettings.ikKneeClampDeg = 175.0f;
+    anim.footIKSettings.ikMinKneeClampDeg = 20.0f;
+
+    // Uneven leg: thigh 0.20 m, shin 0.55 m (total reach 0.75 m).
+    const int THIGH = 0, SHIN = 1, ANKLE = 2;
+    glm::mat4 tHip   = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+    glm::mat4 tKnee  = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.8f, 0.0f));
+    glm::mat4 tAnkle = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.25f, 0.0f));
+    anim.globalBoneMatrices    = { tHip, tKnee, tAnkle };
+    anim.rawGlobalBoneMatrices = { tHip, tKnee, tAnkle };
+    anim.currBoneWorldPos      = { glm::vec3(0.0f, 1.0f, 0.0f),
+                                   glm::vec3(0.0f, 0.8f, 0.0f),
+                                   glm::vec3(0.0f, 0.25f, 0.0f) };
+
+    const glm::mat4 model(1.0f);
+    const glm::vec3 hipWorld(0.0f, 1.0f, 0.0f);
+    glm::mat4 thighRot, shinRot;
+    glm::vec3 ankleOff(0.0f), ankleEnd(0.0f), kneeEnd(0.0f);
+    auto drawnKneeDeg = [&]() -> float {
+        const float a = glm::length(kneeEnd - hipWorld);
+        const float b = glm::length(ankleEnd - kneeEnd);
+        if (a < 1e-5f || b < 1e-5f) return 0.0f;
+        return glm::degrees(std::acos(glm::clamp(
+            glm::dot(hipWorld - kneeEnd, ankleEnd - kneeEnd) / (a * b), -1.0f, 1.0f)));
+    };
+
+    // Far target: 0.80 m below the hip (1.07x reach). Before the drawn-knee clamp
+    // this geometry produced ~176.6 deg even with the hip angle clamped at 2.5 deg.
+    ASSERT_TRUE(anim.SolveLegIK(THIGH, SHIN, ANKLE, model,
+                                glm::vec3(0.0f, 0.20f, 0.0f),
+                                thighRot, shinRot, ankleOff, ankleEnd, kneeEnd));
+    EXPECT_NEAR(glm::length(ankleOff), 0.0f, 1e-6f)
+        << "the ankle must not translate off the shin";
+    EXPECT_NEAR(glm::length(kneeEnd - hipWorld), 0.20f, 1e-3f)
+        << "thigh length must stay constant";
+    EXPECT_NEAR(glm::length(ankleEnd - kneeEnd), 0.55f, 1e-3f)
+        << "shin length must stay constant";
+    const float kneeDeg = drawnKneeDeg();
+    EXPECT_GT(kneeDeg, 0.0f) << "degenerate/NaN knee solve";
+    EXPECT_LE(kneeDeg, 175.0f + 0.5f)
+        << "drawn knee " << kneeDeg
+        << " deg exceeds ikKneeClampDeg with uneven thigh/shin lengths";
+
+    // Just past reach (0.76 m): the soft-extension zone is active, the band
+    // must still hold.
+    ASSERT_TRUE(anim.SolveLegIK(THIGH, SHIN, ANKLE, model,
+                                glm::vec3(0.0f, 0.24f, 0.0f),
+                                thighRot, shinRot, ankleOff, ankleEnd, kneeEnd));
+    EXPECT_LE(drawnKneeDeg(), 175.0f + 0.5f)
+        << "drawn knee exceeds the clamp in the soft-extension zone";
+    EXPECT_NEAR(glm::length(ankleEnd - kneeEnd), 0.55f, 1e-3f);
+
+    // Close target (0.15 m below the hip): the knee must stay inside the band
+    // and at least at the minimum knee angle, with no NaN.
+    ASSERT_TRUE(anim.SolveLegIK(THIGH, SHIN, ANKLE, model,
+                                glm::vec3(0.0f, 0.85f, 0.0f),
+                                thighRot, shinRot, ankleOff, ankleEnd, kneeEnd));
+    const float closeKneeDeg = drawnKneeDeg();
+    EXPECT_TRUE(std::isfinite(closeKneeDeg));
+    EXPECT_GE(closeKneeDeg, 20.0f - 0.5f)
+        << "drawn knee " << closeKneeDeg << " deg folded below the minimum";
+    EXPECT_LE(closeKneeDeg, 175.0f + 0.5f);
+    EXPECT_NEAR(glm::length(ankleOff), 0.0f, 1e-6f);
+}
+
+TEST_F(AnimationTest, SolveLegIK_IsRigid_NoAnkleResidual) {
+    Animator anim(nullptr);
+    anim.SetIKWorldScale(1.0f);
+    anim.footIKSettings.kneeBendWeight = 1.0f;
+    anim.footIKSettings.ikKneeClampDeg = 175.0f;
+
+    // Straight leg: hip (0,1,0) -> knee (0,0.5,0) -> ankle (0,0,0).
+    const int THIGH = 0, SHIN = 1, ANKLE = 2;
+    glm::mat4 tHip   = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+    glm::mat4 tKnee  = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.5f, 0.0f));
+    glm::mat4 tAnkle = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 0.0f)) *
+                       glm::rotate(glm::mat4(1.0f), glm::radians(90.0f),
+                                   glm::vec3(1.0f, 0.0f, 0.0f));
+
+    anim.globalBoneMatrices    = { tHip, tKnee, tAnkle };
+    anim.rawGlobalBoneMatrices = { tHip, tKnee, tAnkle };
+    anim.currBoneWorldPos      = { glm::vec3(0.0f, 1.0f, 0.0f),
+                                   glm::vec3(0.0f, 0.5f, 0.0f),
+                                   glm::vec3(0.0f, 0.0f, 0.0f) };
+
+    const glm::mat4 model(1.0f);
+    glm::mat4 thighRot, shinRot;
+    glm::vec3 ankleOff(0.0f), ankleEnd(0.0f), kneeEnd(0.0f);
+    const glm::vec3 hipWorld(0.0f, 1.0f, 0.0f);
+
+    // Target 2 cm BELOW the ankle: past the leg's reach. The solver must clamp
+    // the reach and keep the chain rigid: no ankle residual, knee in band.
+    const glm::vec3 target(0.0f, -0.02f, 0.0f);
+    ASSERT_TRUE(anim.SolveLegIK(THIGH, SHIN, ANKLE, model, target,
+                                thighRot, shinRot, ankleOff, ankleEnd, kneeEnd));
+    EXPECT_NEAR(glm::length(ankleOff), 0.0f, 1e-6f)
+        << "the ankle must never be translated off the shin (that is the stretch)";
+    EXPECT_NEAR(glm::length(kneeEnd - hipWorld), 0.5f, 1e-3f)
+        << "thigh length must stay constant";
+    EXPECT_NEAR(glm::length(ankleEnd - kneeEnd), 0.5f, 1e-3f)
+        << "shin length must stay constant";
+    const float upperLen = glm::length(hipWorld - kneeEnd);
+    const float lowerLen = glm::length(ankleEnd - kneeEnd);
+    const float kneeAngDeg = glm::degrees(std::acos(glm::clamp(
+        glm::dot(hipWorld - kneeEnd, ankleEnd - kneeEnd) / (upperLen * lowerLen),
+        -1.0f, 1.0f)));
+    EXPECT_LE(kneeAngDeg, anim.footIKSettings.ikKneeClampDeg + 1.0f)
+        << "the drawn knee must stay inside ikKneeClampDeg";
+
+    // Reachable target (0.05 m forward, 0.3 m down from the hip): the ankle ends
+    // exactly on the target and still emits no residual.
+    const glm::vec3 reachable(0.05f, 0.70f, 0.0f);
+    ASSERT_TRUE(anim.SolveLegIK(THIGH, SHIN, ANKLE, model, reachable,
+                                thighRot, shinRot, ankleOff, ankleEnd, kneeEnd));
+    EXPECT_NEAR(glm::length(ankleOff), 0.0f, 1e-6f);
+    EXPECT_NEAR(glm::length(ankleEnd - reachable), 0.0f, 2e-3f)
+        << "a reachable target must be reached by the rigid chain, got error "
+        << glm::length(ankleEnd - reachable) << " m";
+}TEST_F(AnimationTest, SolveLegIK_ReproducesTargetThroughRotatedLegChain) {
+    // Based directly on the known-passing SolveLegIK_AnkleOffsetIsInAnkleBoneLocalFrame test.
+    // The only difference is adding a rotated model matrix to test that frame
+    // conversions still work when the actor is rotated in world space.
+    //
+    // The eval chain is exactly: finalAnkle = lAnkle * translate(ankleOff)
+    // appliedWorld = model * finalAnkle * vec4(0). This is the same pattern the
+    // evaluation sites use: global (ankle local) * translate(ikOffsets[ankle]).
+    //
+    Animator anim(nullptr);
+    anim.SetIKWorldScale(1.0f);
+    anim.footIKSettings.kneeBendWeight = 1.0f;
+    anim.footIKSettings.ikKneeClampDeg = 175.0f;
+
+    const int THIGH = 0, SHIN = 1, ANKLE = 2;
+
+    // Local bone transforms: thigh/shin down -Y, ankle with 90° foot tilt (Mixamo style).
+    const glm::mat4 foot90 = glm::rotate(glm::mat4(1.0f), glm::radians(90.0f), glm::vec3(1, 0, 0));
+    const glm::mat4 lThigh = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::mat4 lShin  = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.5f, 0.0f));
+    const glm::mat4 lAnkle = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 0.0f)) * foot90;
+
+    // Pristine no-IK world matrices.
+    const glm::mat4 wThigh = lThigh;
+    const glm::mat4 wShin  = wThigh * lShin;
+    const glm::mat4 wAnkle = wShin * lAnkle;
+
+    anim.globalBoneMatrices    = { lThigh, lShin, lAnkle };
+    anim.rawGlobalBoneMatrices = { wThigh, wShin, wAnkle };
+    anim.currBoneWorldPos = { glm::vec3(wThigh * glm::vec4(0, 0, 0, 1)),
+                              glm::vec3(wShin  * glm::vec4(0, 0, 0, 1)),
+                              glm::vec3(wAnkle * glm::vec4(0, 0, 0, 1)) };
+
+    // Identity model matrix (the known-passing test uses identity).
+    const glm::mat4 model(1.0f);
+
+    glm::mat4 thighRotOut(1.0f), shinRotOut(1.0f);
+    glm::vec3 ankleOff(0.0f), ankleEnd(0.0f), kneeEnd(0.0f);
+
+    // --- (1) Reachable target ---
+    // For a reachable target, ankleOff should be (near) zero.
+    glm::vec3 reachable = glm::vec3(wThigh * glm::vec4(0.1f, -0.8f, 0.0f, 1.0f));
+    ASSERT_TRUE(anim.SolveLegIK(THIGH, SHIN, ANKLE, model, reachable,
+                                thighRotOut, shinRotOut, ankleOff, ankleEnd, kneeEnd));
+    // RIGID: the solve never translates the ankle, for reachable or far targets.
+    EXPECT_NEAR(glm::length(ankleOff), 0.0f, 1e-6f);
+    // The rotated chain still reproduces a reachable target exactly.
+    EXPECT_NEAR(glm::length(ankleEnd - reachable), 0.0f, 2e-3f)
+        << "rotated chain must reach a reachable target, error "
+        << glm::length(ankleEnd - reachable) << " m";
+
+    // --- (2) Unreachable target: clamped, rigid, no residual ---
+    const glm::vec3 target(0.0f, -0.02f, 0.0f);
+    ASSERT_TRUE(anim.SolveLegIK(THIGH, SHIN, ANKLE, model, target,
+                                thighRotOut, shinRotOut, ankleOff, ankleEnd, kneeEnd));
+    EXPECT_NEAR(glm::length(ankleOff), 0.0f, 1e-6f)
+        << "unreachable target must clamp the reach, not translate the ankle";
+    const float thighLen = glm::length(kneeEnd - glm::vec3(wThigh * glm::vec4(0, 0, 0, 1)));
+    const float shinLen  = glm::length(ankleEnd - kneeEnd);
+    EXPECT_NEAR(thighLen, 0.5f, 1e-3f) << "thigh length must stay constant";
+    EXPECT_NEAR(shinLen,  0.5f, 1e-3f) << "shin length must stay constant";
 }
 
 // =============================================================================

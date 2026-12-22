@@ -340,10 +340,10 @@ TEST_F(HybridAnimationSystemTest, MotionDatabase_CacheOptimizedSearch) {
     EXPECT_GT(candidates.size(), 0);
     EXPECT_LE(candidates.size(), 5);
     
-    // Results should be sorted by score
+    // Results should be sorted by score (ascending: best/lowest score first)
     if (candidates.size() > 1) {
         for (size_t i = 1; i < candidates.size(); i++) {
-            EXPECT_LE(candidates[i].second, candidates[i-1].second);
+            EXPECT_GE(candidates[i].second, candidates[i-1].second);
         }
     }
     

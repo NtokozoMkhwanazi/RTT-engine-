@@ -473,13 +473,12 @@ TEST(AnimatedCharacter, FsmLandingCrossfadesInsteadOfHardCut) {
     ASSERT_FALSE(cc.mmAirborne()) << "must land within the fall budget";
     ASSERT_EQ(cc.state(), AnimationState::WALK) << "must land into the walk state";
 
-    // Landing is a crossfade (2+ animator layers: outgoing Jump + incoming
+    // Landing is a crossfade (2+ animator layers: outgoing Fall + incoming
     // Walk), not the old hard Play() cut which left exactly one layer.
-    // (Fall clip temporarily removed — Jump covers the entire arc.)
     EXPECT_GE(cc.animator()->GetActiveAnimationLayerCount(), 2)
-        << "Jump->Walk landing must crossfade instead of hard-cutting";
+        << "Fall->Walk landing must crossfade instead of hard-cutting";
 
-    // The blend completes and the outgoing Jump layer is pruned.
+    // The blend completes and the outgoing Fall layer is pruned.
     for (int i = 0; i < 40; ++i) cc.update(dt, move, FlatTerrain);
     EXPECT_EQ(cc.animator()->GetActiveAnimationLayerCount(), 1)
         << "finished crossfade must collapse back to a single layer";
@@ -515,7 +514,7 @@ TEST(AnimatedCharacter, MotionMatchingSelectsCorrectClipsWhileMoving) {
     walk.moveDirection = glm::vec2(0.0f, -1.0f);
     walk.moveMagnitude = 1.0f;
     for (int i = 0; i < 90; ++i) cc.update(dt, walk, FlatTerrain);
-    EXPECT_GE(cc.currentSpeed(), 1.4f) << "should be at walk speed";
+    EXPECT_GE(cc.currentSpeed(), 1.9f) << "should be at walk speed";
     EXPECT_EQ(groundedClip(), "Walk");
     EXPECT_TRUE(cc.mmAirborne() == false);
     EXPECT_NE(groundedClip(), "Jump");
@@ -611,10 +610,8 @@ TEST(AnimatedCharacter, PoseAndPositionChangeWhileWalking) {
     }
 
     // The matcher must be driving the Walk clip at full walk speed.
-    // (speed cap was lowered 2.0 -> 1.5 m/s to stop the matcher from
-    // selecting jog/run clips; see AnimatedCharacter::update)
     EXPECT_EQ(cc.activeClipName(), "Walk");
-    EXPECT_GE(cc.currentSpeed(), 1.4f) << "should be at walk speed";
+    EXPECT_GE(cc.currentSpeed(), 1.9f);
 
     // The character must physically move forward (camera-follow in play mode
     // keeps the bot centered on screen, so this is what proves motion).
@@ -717,13 +714,11 @@ TEST(AnimatedCharacter, FootCycleWhileWalkingMatchesClipsAndPlants) {
     EXPECT_GT(maxLY - minLY, 5.0f) << "left foot must lift/plant during walk";
     EXPECT_GT(maxRY - minRY, 5.0f) << "right foot must lift/plant during walk";
 
-    // Anti-footskate: the Walk clip rate is physicsSpeed/clipStrideSpeed so a
-    // stride's ground coverage matches the character's actual movement. With
-    // the walk speed cap at ~1.5 m/s the Walk clip's natural stride is slightly
-    // faster, so the rate lands just below real-time (within the [0.6,1.5]
-    // clamp) rather than above it.
-    EXPECT_GT(cc.debugClipSpeed(1), 0.8f)
-        << "Walk clip must play at an active anti-footskate rate within the clamp";
+    // Anti-footskate: the Walk clip plays at a rate that makes its stride
+    // match the physics speed. Effective clip speed = mean pose speed * rate
+    // must equal the character speed (within the clamp band).
+    EXPECT_GT(cc.debugClipSpeed(1), 1.0f)
+        << "Walk clip must play slightly faster than real time to match 2 m/s";
     EXPECT_LT(cc.debugClipSpeed(1), 1.5f);
     EXPECT_NEAR(cc.debugClipSpeed(0), 1.0f, 0.01f)
         << "Idle clip must play at real time";
@@ -764,12 +759,11 @@ TEST(AnimatedCharacter, LoadsContextDatabases) {
     ASSERT_TRUE(cc.load("assets/bot.fbx"));
     ASSERT_GE(cc.loadLocomotion("assets"), 1);
 
-    // The enriched locomotion context carries extra clips (Walk/Run/Jump)
-    // beyond the 7 fixed FSM slots, and is built eagerly as the default
-    // search domain.  (Jog, Catwalk, turns, RunLookBack, and Fall are
-    // temporarily pruned — see ensureContextBuilt.
-    EXPECT_GE(cc.contextClipCount(AnimatedCharacter::MotionContext::LOCOMOTION), 4)
-        << "locomotion context must hold the core locomotion clips";
+    // The enriched locomotion context carries the extra clips (Jog, turns,
+    // catwalk, run-look-back) beyond the 7 fixed FSM slots, and is built
+    // eagerly as the default search domain.
+    EXPECT_GE(cc.contextClipCount(AnimatedCharacter::MotionContext::LOCOMOTION), 8)
+        << "locomotion context must hold the extra locomotion clips";
     EXPECT_EQ(cc.motionContext(), AnimatedCharacter::MotionContext::LOCOMOTION);
     EXPECT_GT(cc.contextPoseCount(AnimatedCharacter::MotionContext::LOCOMOTION), 0u);
 

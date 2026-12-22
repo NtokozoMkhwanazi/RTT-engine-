@@ -182,3 +182,33 @@ TEST(FSMBlendBands, SetBlendBandsTakesEffect) {
     EXPECT_NEAR(fsm.getIdleToWalkThreshold(), 0.3f, 1e-4f);
     EXPECT_NEAR(fsm.getWalkToRunThreshold(), 0.6f, 1e-4f);
 }
+
+// ============================================================================
+// BoneMatrixBuffer capacity hardening (Point 3 - mismatched FBX skeleton)
+// ============================================================================
+
+/**
+ * Initialize() hard-caps bone count (kHardMaxBones) BEFORE any glGenBuffers, so
+ * a malformed/mismatched FBX skeleton can't force a multi-MB UBO/SSBO or a
+ * buffer smaller than the shader declares. GL-free: the cap check is first.
+ */
+TEST(BoneMatrixBufferCapacity, InitializeRejectsZeroAndOversized) {
+    BoneMatrixBuffer b;
+    EXPECT_FALSE(b.Initialize(0));                                  // no zero-cap buffer
+    EXPECT_FALSE(b.Initialize(BoneMatrixBuffer::kHardMaxBones + 1)); // over cap
+    EXPECT_FALSE(b.IsInitialized());                               // never touched GL
+}
+
+/**
+ * ComputeBatch is GL-free (documented "GL-free (no GL call)"): flatten N
+ * animator bone-matrix slabs into one staging SoA, skipping nulls/empties.
+ */
+TEST(BoneMatrixBufferCapacity, ComputeBatchFlattensSlabs) {
+    std::vector<glm::mat4> a(3), b(2), empty;
+    const glm::mat4 marker(2.0f);
+    a[0] = marker;
+    const std::vector<const std::vector<glm::mat4>*> batches{ &a, nullptr, &b, &empty };
+    std::vector<glm::mat4> out = BoneMatrixBuffer::ComputeBatch(batches);
+    EXPECT_EQ(out.size(), 5u);   // null + empty skipped
+    EXPECT_EQ(out[0], marker);
+}

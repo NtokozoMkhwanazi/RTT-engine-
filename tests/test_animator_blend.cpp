@@ -207,8 +207,9 @@ TEST(AnimatorBlend, Crossfade_OldLayerActuallyFadesOut) {
 
     // The old clip must have faded to ~0 weight, NOT stuck at 1.0 (the stuck
     // layer bug stacked every played clip into a permanent equal-weight blend).
-    // Fully-faded layers are only erased once the list grows past 4 layers, so
-    // assert on the weights rather than the layer count.
+    // With the unconditional fade-out fix, fully-faded layers are erased on
+    // every frame, so clip A may either be gone entirely or present with a
+    // near-zero weight.
     int count = anim.GetActiveAnimationLayerCount();
     float wA = -1.0f, wB = -1.0f;
     for (int i = 0; i < count; ++i) {
@@ -217,8 +218,10 @@ TEST(AnimatorBlend, Crossfade_OldLayerActuallyFadesOut) {
         if (l->animation == &clipA) wA = l->weight;
         if (l->animation == &clipB) wB = l->weight;
     }
-    ASSERT_GE(wA, 0.0f) << "old clip layer not found";
-    EXPECT_LT(wA, 0.01f) << "old clip stuck at weight " << wA;
+    // Old clip: either erased (wA stays -1) or present with weight < 0.01
+    if (wA >= 0.0f) {
+        EXPECT_LT(wA, 0.01f) << "old clip stuck at weight " << wA;
+    }
     ASSERT_GE(wB, 0.0f) << "new clip layer not found";
     EXPECT_NEAR(wB, 1.0f, 1e-3f);
 

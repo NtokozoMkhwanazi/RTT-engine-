@@ -403,7 +403,7 @@ TEST_F(EventSystemTest, EntityCreatedEvent) {
         EXPECT_EQ(event.type, EventType::EntityCreated);
     });
     
-    auto entity = world.createEntity();
+    world.createEntity();
     world.getEventSystem().processEvents();
     
     EXPECT_TRUE(eventReceived);
@@ -460,8 +460,8 @@ TEST_F(EventSystemTest, SubscribeOnce) {
         callCount++;
     });
     
-    auto entity1 = world.createEntity();
-    auto entity2 = world.createEntity();
+    world.createEntity();
+    world.createEntity();
     world.getEventSystem().processEvents();
     
     EXPECT_EQ(callCount, 1);  // Should only be called once
@@ -482,7 +482,7 @@ TEST_F(EventSystemTest, EventPriority) {
         executionOrder.push_back(3);
     }, 5);  // Medium priority
     
-    auto entity = world.createEntity();
+    world.createEntity();
     world.getEventSystem().processEvents();
     
     ASSERT_EQ(executionOrder.size(), 3);
@@ -818,7 +818,7 @@ TEST_F(ECSIntegrationTest, PerformanceComparison) {
     world2.init();
     
     for (int i = 0; i < entityCount; ++i) {
-        auto entity = world2.createEntityWithComponents<TransformComponent, MeshComponent>();
+        world2.createEntityWithComponents<TransformComponent, MeshComponent>();
     }
     
     auto archetypeTime = std::chrono::high_resolution_clock::now() - start;

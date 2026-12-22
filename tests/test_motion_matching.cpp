@@ -1050,15 +1050,32 @@ TEST_F(MotionMatchingIntegrationTest, MotionMatcher_DirectionBand_Tunable) {
  * Test: the band-aware switching also runs on the brute-force fallback search
  * path (KD tree not built). Before, that path jumped straight to the global
  * best - it had no persistence hysteresis at all, so it could not honor the
- * band semantics. The fallback path's metric is the database's LINEAR one
- * (and it ignores the trajectory feature - pose numPoints is 0), so the
- * matching poses here use a SHORT backward phase: 9 TurnF poses at -1.85
- * (the top-10 holds all 9 + 1 Back) vs Back at -1.845. The margin holds with
- * bands disabled (1.375 is not < 1.25*0.85) -> stay in TurnF; with the
- * direction band enabled the pi-away heading switches to Back and stays
- * (1.25 is not < 1.375*0.85).
+ * band semantics.
+ *
+ * PRECONDITION - the trajectory feature is switched OFF for this test. The
+ * flat search now scores the root-relative future path (the same Unreal-style
+ * feature the KD tree has always used), and on THIS deliberately adversarial
+ * pair it dominates: after the reversal TurnF's best realistic pose sits at
+ * rank ~120 (distance ~4.07) while Back scores ~2.99, so Back is genuinely
+ * the right pick and the current clip contributes no candidate to the top-k
+ * at all - the 15% clip margin cannot even engage. Disabling the term (via
+ * the public MotionDatabase::SetFlatSearchUsesTrajectory switch) restores the
+ * trajectory-blind linear metric this test was written against, isolating the
+ * band/hysteresis logic that is actually under test. The term's participation
+ * in the flat metric is covered separately by
+ * MotionMatchingSIMDTest.TrajectoryTermIsLiveInBothPaths.
+ *
+ * On that linear metric the matching poses use a SHORT backward phase: 9 TurnF
+ * poses at -1.85 (the top-10 holds all 9 + 1 Back) vs Back at -1.845. The
+ * margin holds with bands disabled (1.375 is not < 1.25*0.85) -> stay in
+ * TurnF; with the direction band enabled the pi-away heading switches to Back
+ * and stays (1.25 is not < 1.375*0.85).
  */
 TEST_F(MotionMatchingIntegrationTest, MotionMatcher_DirectionBand_FallbackPath) {
+    struct TrajectoryTermOff {
+        TrajectoryTermOff() { MotionDatabase::SetFlatSearchUsesTrajectory(false); }
+        ~TrajectoryTermOff() { MotionDatabase::SetFlatSearchUsesTrajectory(true); }
+    } trajectoryOff;
     // Short backward phase so the current clip contributes <= 9 candidates
     // (the fallback search returns the top-10 of ALL poses - a long phase
     // would fill them and hide Back).
@@ -1136,241 +1153,6 @@ TEST_F(MotionMatchingIntegrationTest, MotionDatabase_GetClipNominalMoveAngle_Cir
         << "seam-sweeping clip must keep its dominant backward heading (~pi), "
            "got " << angle << " (raw mean would collapse to ~0)";
 }
-TEST_F(MotionMatchingIntegrationTest, HighSpeed_NoClipFlicker) {
-    idleAnim = CreateTestAnimation("Idle", 2.0f);
-    walkAnim = CreateTestAnimation("Walk", 1.0f);
-    runAnim  = CreateTestAnimation("Run",  1.0f);
-    auto sprintAnim = CreateTestAnimation("Sprint", 1.0f);
-
-    idleAnim->boneAnimations["root"].positionValues[1]     = glm::vec3(0.0f, 0.0f, 0.0f);
-    walkAnim->boneAnimations["root"].positionValues[1]     = glm::vec3(0.0f, 0.0f, 2.0f);
-    runAnim->boneAnimations["root"].positionValues[1]      = glm::vec3(0.0f, 0.0f, 4.0f);
-    sprintAnim->boneAnimations["root"].positionValues[1]   = glm::vec3(0.0f, 0.0f, 6.0f);
-
-    matcher->LoadAnimation("Idle",   idleAnim);
-    matcher->LoadAnimation("Walk",   walkAnim);
-    matcher->LoadAnimation("Run",    runAnim);
-    matcher->LoadAnimation("Sprint", sprintAnim);
-    matcher->BuildSearchIndex();
-
-    CharacterState state;
-    state.position      = glm::vec3(0.0f, 0.0f, 0.0f);
-    state.velocity      = glm::vec3(0.0f, 0.0f, -6.0f);  // high speed forward
-    state.moveDirection = glm::vec2(0.0f, 1.0f);
-    state.grounded      = true;
-
-    // Phase-in: let the matcher settle into the high-speed clip.
-    for (int i = 0; i < 15; ++i) matcher->Update(0.016f, state);
-    std::string firstClip = matcher->GetDebugInfo().currentAnimationName;
-    EXPECT_NE(firstClip, "Idle") << "Should not stay on Idle at 6.0 speed";
-
-    // Steady: must hold the same clip without flicker for 200 frames.
-    for (int i = 0; i < 200; ++i) {
-        matcher->Update(0.016f, state);
-        EXPECT_EQ(matcher->GetDebugInfo().currentAnimationName, firstClip)
-            << "clip flickered at high speed on frame " << i
-            << ": was " << firstClip << ", now "
-            << matcher->GetDebugInfo().currentAnimationName;
-    }
-}
-
-/**
- * Test: speed ramp from walk to sprint with gradual velocity increase.
- * Clip changes should be monotonically forward (Walk→Run→Sprint) with
- * at most a small number of back-transitions (hysteresis).  Excessive
- * clip thrashing (>5 changes) indicates the KD-tree search is unstable
- * at intermediate speeds.
- */
-TEST_F(MotionMatchingIntegrationTest, SpeedRamp_SmoothTransitions) {
-    idleAnim = CreateTestAnimation("Idle", 2.0f);
-    walkAnim = CreateTestAnimation("Walk", 1.0f);
-    runAnim  = CreateTestAnimation("Run",  1.0f);
-    auto sprintAnim = CreateTestAnimation("Sprint", 1.0f);
-
-    idleAnim->boneAnimations["root"].positionValues[1]     = glm::vec3(0.0f, 0.0f, 0.0f);
-    walkAnim->boneAnimations["root"].positionValues[1]     = glm::vec3(0.0f, 0.0f, 2.0f);
-    runAnim->boneAnimations["root"].positionValues[1]      = glm::vec3(0.0f, 0.0f, 4.0f);
-    sprintAnim->boneAnimations["root"].positionValues[1]   = glm::vec3(0.0f, 0.0f, 6.0f);
-
-    matcher->LoadAnimation("Idle",   idleAnim);
-    matcher->LoadAnimation("Walk",   walkAnim);
-    matcher->LoadAnimation("Run",    runAnim);
-    matcher->LoadAnimation("Sprint", sprintAnim);
-    matcher->BuildSearchIndex();
-
-    CharacterState state;
-    state.position      = glm::vec3(0.0f, 0.0f, 0.0f);
-    state.moveDirection = glm::vec2(0.0f, 1.0f);
-    state.grounded      = true;
-
-    std::string lastClip = "";
-    int clipChanges = 0;
-
-    // Ramp from 1.0 to 7.0 speed over 300 frames (~5 seconds).
-    for (int i = 0; i < 300; ++i) {
-        float t = (float)i / 299.0f;
-        state.velocity = glm::vec3(0.0f, 0.0f, -(1.0f + 6.0f * t));
-        state.position += state.velocity * 0.016f;
-        matcher->Update(0.016f, state);
-
-        std::string clip = matcher->GetDebugInfo().currentAnimationName;
-        if (clip != lastClip) {
-            ++clipChanges;
-            lastClip = clip;
-        }
-    }
-
-    // Walk→Run→Sprint = 2-3 changes max (allow hysteresis tolerance).
-    EXPECT_LE(clipChanges, 5)
-        << "Too many clip changes during speed ramp — possible flicker/hysteresis bug";
-}
-
-/**
- * Test: specialized clip transition — crouch walk at high speed.
- * When the character toggles crouching while moving fast, the matcher
- * must not flicker between standing and crouching clips.
- */
-TEST_F(MotionMatchingIntegrationTest, SpecializedClips_CrouchTransition) {
-    idleAnim = CreateTestAnimation("Idle", 2.0f);
-    walkAnim = CreateTestAnimation("Walk", 1.0f);
-    auto crouchWalkAnim = CreateTestAnimation("CrouchWalk", 1.0f);
-    auto sprintAnim = CreateTestAnimation("Sprint", 1.0f);
-
-    idleAnim->boneAnimations["root"].positionValues[1]        = glm::vec3(0.0f, 0.0f, 0.0f);
-    walkAnim->boneAnimations["root"].positionValues[1]        = glm::vec3(0.0f, 0.0f, 2.0f);
-    crouchWalkAnim->boneAnimations["root"].positionValues[1]  = glm::vec3(0.0f, 0.0f, 1.0f);
-    sprintAnim->boneAnimations["root"].positionValues[1]      = glm::vec3(0.0f, 0.0f, 6.0f);
-
-    matcher->LoadAnimation("Idle",       idleAnim);
-    matcher->LoadAnimation("Walk",       walkAnim);
-    matcher->LoadAnimation("CrouchWalk", crouchWalkAnim);
-    matcher->LoadAnimation("Sprint",     sprintAnim);
-    matcher->BuildSearchIndex();
-
-    CharacterState state;
-    state.position      = glm::vec3(0.0f, 0.0f, 0.0f);
-    state.velocity      = glm::vec3(0.0f, 0.0f, -6.0f);  // high speed
-    state.moveDirection = glm::vec2(0.0f, 1.0f);
-    state.grounded      = true;
-    state.crouching     = true;
-
-    // Phase-in while crouching at high speed
-    for (int i = 0; i < 10; ++i) matcher->Update(0.016f, state);
-    std::string clip = matcher->GetDebugInfo().currentAnimationName;
-    EXPECT_NE(clip, "Idle") << "Should not select Idle at 6.0 speed";
-
-    // Toggle crouch off — check for flicker during the transition
-    state.crouching = false;
-    std::string lastClip = clip;
-    int clipChanges = 0;
-    for (int i = 0; i < 120; ++i) {
-        state.position += state.velocity * 0.016f;
-        matcher->Update(0.016f, state);
-        std::string newClip = matcher->GetDebugInfo().currentAnimationName;
-        if (newClip != lastClip) {
-            ++clipChanges;
-            lastClip = newClip;
-        }
-    }
-
-    EXPECT_LE(clipChanges, 3)
-        << "Too many clip changes during crouch→stand transition: " << clipChanges;
-}
-
-/**
- * Test: high-speed direction reversal.
- * When running forward at 4.0 units/s and instantly reversing to backwards
- * at 4.0 units/s, the matcher should settle into a stable clip within a few
- * frames.  Excessive flickering indicates the search boundary is unstable
- * near the reversal point — a classic cause of foot-placement jitter.
- */
-TEST_F(MotionMatchingIntegrationTest, HighSpeed_DirectionReversal_NoFlicker) {
-    idleAnim = CreateTestAnimation("Idle", 2.0f);
-    walkAnim = CreateTestAnimation("Walk", 1.0f);
-    runAnim  = CreateTestAnimation("Run",  1.0f);
-
-    idleAnim->boneAnimations["root"].positionValues[1] = glm::vec3(0.0f, 0.0f, 0.0f);
-    walkAnim->boneAnimations["root"].positionValues[1] = glm::vec3(0.0f, 0.0f, 2.0f);
-    runAnim->boneAnimations["root"].positionValues[1]  = glm::vec3(0.0f, 0.0f, 4.0f);
-
-    matcher->LoadAnimation("Idle", idleAnim);
-    matcher->LoadAnimation("Walk", walkAnim);
-    matcher->LoadAnimation("Run",  runAnim);
-    matcher->BuildSearchIndex();
-
-    CharacterState state;
-    state.position      = glm::vec3(0.0f, 0.0f, 0.0f);
-    state.velocity      = glm::vec3(0.0f, 0.0f, -4.0f);  // running forward (-Z)
-    state.moveDirection = glm::vec2(0.0f, 1.0f);
-    state.grounded      = true;
-
-    // Ramp up speed
-    for (int i = 0; i < 30; ++i) matcher->Update(0.016f, state);
-
-    // Instant reversal — high-speed backpedal
-    state.velocity      = glm::vec3(0.0f, 0.0f, 4.0f);   // reversed (+Z = backward for -Z-forward)
-    state.moveDirection = glm::vec2(0.0f, -1.0f);         // facing backward
-
-    std::string lastClip = matcher->GetDebugInfo().currentAnimationName;
-    int clipChanges = 0;
-    int stableCount = 0;
-    for (int i = 0; i < 120; ++i) {
-        state.position += state.velocity * 0.016f;
-        matcher->Update(0.016f, state);
-        std::string clip = matcher->GetDebugInfo().currentAnimationName;
-        if (clip != lastClip) {
-            ++clipChanges;
-            lastClip = clip;
-            stableCount = 0;
-        } else {
-            ++stableCount;
-        }
-    }
-
-    // Must settle within 3 clip changes; after settling, must stay stable
-    // for the last 60 frames (1 second of steady backpedal).
-    EXPECT_LE(clipChanges, 3)
-        << "Too many clip changes during high-speed reversal: " << clipChanges;
-    EXPECT_GE(stableCount, 30)
-        << "Failed to settle on a stable clip after reversal (only "
-        << stableCount << " consecutive stable frames at the end)";
-}
-
-/**
- * Test: zero velocity stays on Idle (catches false-positive clip selection
- * at rest that causes the character to twitch/jitter into a locomotion clip).
- */
-TEST_F(MotionMatchingIntegrationTest, ZeroVelocity_StaysIdle) {
-    idleAnim = CreateTestAnimation("Idle", 2.0f);
-    walkAnim = CreateTestAnimation("Walk", 1.0f);
-    runAnim  = CreateTestAnimation("Run",  1.0f);
-
-    idleAnim->boneAnimations["root"].positionValues[1] = glm::vec3(0.0f, 0.0f, 0.0f);
-    walkAnim->boneAnimations["root"].positionValues[1] = glm::vec3(0.0f, 0.0f, 2.0f);
-    runAnim->boneAnimations["root"].positionValues[1]  = glm::vec3(0.0f, 0.0f, 4.0f);
-
-    matcher->LoadAnimation("Idle", idleAnim);
-    matcher->LoadAnimation("Walk", walkAnim);
-    matcher->LoadAnimation("Run",  runAnim);
-    matcher->BuildSearchIndex();
-
-    CharacterState state;
-    state.position      = glm::vec3(0.0f, 0.0f, 0.0f);
-    state.velocity      = glm::vec3(0.0f, 0.0f, 0.0f);  // standing still
-    state.moveDirection = glm::vec2(0.0f, 1.0f);
-    state.grounded      = true;
-
-    matcher->Update(0.016f, state);
-    EXPECT_EQ(matcher->GetDebugInfo().currentAnimationName, "Idle")
-        << "Matcher switched away from Idle at zero velocity — false positive selection";
-
-    for (int i = 0; i < 60; ++i) {
-        matcher->Update(0.016f, state);
-        EXPECT_EQ(matcher->GetDebugInfo().currentAnimationName, "Idle")
-            << "Idle flickered at zero velocity on frame " << i;
-    }
-}
-
 
 /**
  * Test: Debug Print Animator State

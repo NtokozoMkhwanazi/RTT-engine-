@@ -165,6 +165,14 @@ bool IsRed(const unsigned char* p)    { return p[0] > 150 && p[1] < 60 && p[2] <
 bool IsBlue(const unsigned char* p)   { return p[2] > 150 && p[0] < 60 && p[1] < 60; }
 bool IsGreen(const unsigned char* p)  { return p[1] > 150 && p[0] < 60 && p[2] < 60; }
 bool IsYellow(const unsigned char* p) { return p[0] > 150 && p[1] > 150 && p[2] < 60; }
+// "Lit red" — a red quad under the Vulkan PBR (Cook-Torrance) forward pass is
+// dimmer than the Lambert/IsRed threshold (IsRed expects r>150). The deferred
+// G-Buffer test asserts the same ~ (85,32,36) value; pbr_skinned.frag
+// (= pbr_mesh.frag) must match. Red must dominate and be visibly lit (r > 60).
+bool IsLitRed(const unsigned char* p) {
+    return p[0] > 60 && p[0] >= p[1] * 2 && p[0] >= p[2] * 2
+           && p[1] < 120 && p[2] < 120;
+}
 
 int CountColor(const unsigned char* rgba, int w, int h, bool (*pred)(const unsigned char*)) {
     int n = 0;
@@ -1067,6 +1075,545 @@ TEST(RHI, Fsr3EasuGlUpscalesLowResScene) {
         << "GL EASU must keep the right half blue-dominant (blue=" << rightB << ", red=" << rightR << ")";
 
     rhi->shutdown();
+}
+
+TEST(RHI, VulkanBackend_PbrPomActiveOnHeightTexture) {
+    // The Vulkan PBR shader (pbr_mesh.frag) implements Parallax Occlusion
+    // Mapping by reading surface height from the albedo texture's ALPHA
+    // channel (CalculatePOM: 1.0 - texture(a).a). alpha=255 -> no displacement;
+    // alpha=0 -> full displacement. This proves the POM path on the RHI is
+    // LIVE: the same textured quad renders DIFFERENTLY with a height-bearing
+    // alpha than with a flat alpha.
+    //
+    // VK-only: RHIGL.cpp's PBR fragment samples .rgb only (no alpha-POM yet),
+    // so this is deliberately not a GL/Vk parity test.
+    auto makeScene = [](uint8_t alpha) -> RHI::OffscreenScene {
+        const int TW = 32, TH = 32;   // 1-texel horizontal stripes; 0.04 UV POM
+                                      // shift = 1.28 texels at the grazing angle.
+        RHI::OffscreenMesh mesh = MakeQuadMesh({});
+        mesh.textureWidth  = TW;
+        mesh.textureHeight = TH;
+        mesh.texturePixels.resize((size_t)TW * TH * 4);
+        for (int y = 0; y < TH; ++y) {
+            const unsigned char v = (y & 1) ? 255u : 0u;   // alternating bright/dark rows
+            for (int x = 0; x < TW; ++x) {
+                unsigned char* p = &mesh.texturePixels[(size_t)(y * TW + x) * 4];
+                p[0] = p[1] = p[2] = v; p[3] = alpha;
+            }
+        }
+        RHI::OffscreenInstance inst{};
+        const RHI::Mat4 m = RHI::mat4TranslateScale(0.0f, 0.0f, -4.0f, 4.0f);
+        std::memcpy(inst.model, m.m, sizeof(m.m));
+        inst.color[0] = inst.color[1] = inst.color[2] = inst.color[3] = 1.0f;
+        mesh.instances.push_back(inst);
+
+        RHI::OffscreenScene scene;
+        // Camera above the +Z-facing quad looking at its centre: viewDirTS ~
+        // (0, 0.7, 0.7) so POM shifts UVs by ~0.04 (1.28 texels @32px).
+        scene.camera.eye[0]    = 0.0f; scene.camera.eye[1] = 4.0f; scene.camera.eye[2] = 0.0f;
+        scene.camera.target[0] = 0.0f; scene.camera.target[1] = 0.0f; scene.camera.target[2] = -4.0f;
+        scene.camera.fovDeg    = 60.0f;
+        scene.camera.farPlane  = 100.0f;
+        scene.pbrEnabled       = true;
+        scene.meshes.push_back(mesh);
+        return scene;
+    };
+
+    // --- POM ACTIVE (alpha = 0 -> full height) ---
+    auto vk = RHI::createRHI(RHI::GraphicsAPI::Vulkan);
+    ASSERT_NE(vk, nullptr);
+    if (!vk->available() || !vk->initialize(128, 128, "rhi-vk-pom-a"))
+        GTEST_SKIP() << "no Vulkan on this machine";
+    std::vector<unsigned char> pom(128 * 128 * 4);
+    ASSERT_TRUE(vk->renderOffscreenScene(128, 128, makeScene(0), pom.data()));
+    vk->shutdown();
+
+    // --- FLAT CONTROL (alpha = 255 -> POM is a no-op) ---
+    // Fresh RHI so the texture cache re-uploads the flat-alpha bytes (the
+    // Vulkan cache is keyed by size, not content).
+    auto vk2 = RHI::createRHI(RHI::GraphicsAPI::Vulkan);
+    ASSERT_NE(vk2, nullptr);
+    if (!vk2->available() || !vk2->initialize(128, 128, "rhi-vk-pom-b"))
+        GTEST_SKIP() << "no Vulkan on this machine";
+    std::vector<unsigned char> flat(128 * 128 * 4);
+    ASSERT_TRUE(vk2->renderOffscreenScene(128, 128, makeScene(255), flat.data()));
+
+    // POM must displace the sampled UVs: the height-shifted image differs
+    // measurably from the flat-alpha control. Both renders are frame 0 (no
+    // Halton jitter) so the comparison is deterministic.
+    int diff = 0;
+    for (int i = 0; i < (int)pom.size(); ++i) {
+        int d = (int)pom[i] - (int)flat[i]; if (d < 0) d = -d; diff += d;
+    }
+    EXPECT_GT(diff, 5000) << "POM on a height-bearing texture must displace the "
+                          << "sampled UVs vs the flat-alpha control (diff=" << diff << ")";
+    vk2->shutdown();
+}
+
+TEST(RHI, GLAndVulkanRenderIdenticalPomScene) {
+    // GL<->Vulkan parity for the PBR Parallax Occlusion Mapping path.
+    // pbr_mesh.frag (Vulkan) ray-marches surface height read from the albedo
+    // texture's ALPHA channel (displacementScale=0.04). rhiopengl's pbrFsSrc
+    // now runs the IDENTICAL CalculatePOM arithmetic (sampled from the bound
+    // `uTex`), so a height-bearing albedo must render the same displaced image
+    // on both APIs. Scene mirrors VulkanBackend_PbrPomActiveOnHeightTexture:
+    // +Z quad at z=-4, camera (0,4,0)->(0,0,-4) so viewDirTS~(0,0.7,0.7) shifts
+    // UVs ~1 row on a 32x32 bright/dark stripe texture; alpha selects height.
+    auto makeScene = [](uint8_t alpha) -> RHI::OffscreenScene {
+        const int TW = 32, TH = 32;
+        RHI::OffscreenMesh mesh = MakeQuadMesh({});
+        mesh.textureWidth  = TW; mesh.textureHeight = TH;
+        mesh.texturePixels.resize((size_t)TW * TH * 4);
+        for (int y = 0; y < TH; ++y) {
+            const bool bright = (y & 1) != 0;   // odd rows: PBR-lit red; even: dark
+            for (int x = 0; x < TW; ++x) {
+                unsigned char* p = &mesh.texturePixels[(size_t)(y * TW + x) * 4];
+                if (bright) { p[0] = 255; p[1] = 25; p[2] = 25; }   // -> ~IsLitRed
+                else        { p[0] = 8;   p[1] = 8;  p[2] = 8;   }   // -> ambient
+                p[3] = alpha;   // 0 = full height (POM active), 255 = flat
+            }
+        }
+        RHI::OffscreenInstance inst{};
+        const RHI::Mat4 m = RHI::mat4TranslateScale(0.0f, 0.0f, -4.0f, 4.0f);
+        std::memcpy(inst.model, m.m, sizeof(inst.model));
+        inst.color[0] = inst.color[1] = inst.color[2] = inst.color[3] = 1.0f;
+        mesh.instances.push_back(inst);
+        RHI::OffscreenScene scene;
+        scene.camera.eye[0]    = 0.0f; scene.camera.eye[1] = 4.0f; scene.camera.eye[2] = 0.0f;
+        scene.camera.target[0] = 0.0f; scene.camera.target[1] = 0.0f; scene.camera.target[2] = -4.0f;
+        scene.camera.fovDeg    = 60.0f; scene.camera.farPlane = 100.0f;
+        scene.pbrEnabled       = true;
+        scene.meshes.push_back(mesh);
+        return scene;
+    };
+
+    // --- GL: POM active (alpha=0) ---
+    auto gl = RHI::createRHI(RHI::GraphicsAPI::OpenGL);
+    ASSERT_NE(gl, nullptr);
+    if (!gl->available() || !gl->initialize(128, 128, "rhi-gl-pom-a"))
+        GTEST_SKIP() << "OpenGL backend unavailable on this machine";
+    std::vector<unsigned char> glPom(128 * 128 * 4);
+    ASSERT_TRUE(gl->renderOffscreenScene(128, 128, makeScene(0), glPom.data()));
+    gl->shutdown();
+
+    // --- GL: flat control (alpha=255), fresh RHI (no texture-cache reuse) ---
+    auto glFlat = RHI::createRHI(RHI::GraphicsAPI::OpenGL);
+    ASSERT_NE(glFlat, nullptr);
+    ASSERT_TRUE(glFlat->initialize(128, 128, "rhi-gl-pom-b"));
+    std::vector<unsigned char> glFlatPx(128 * 128 * 4);
+    ASSERT_TRUE(glFlat->renderOffscreenScene(128, 128, makeScene(255), glFlatPx.data()));
+    glFlat->shutdown();
+
+    // --- Vulkan: POM active (alpha=0) ---
+    auto vk = RHI::createRHI(RHI::GraphicsAPI::Vulkan);
+    ASSERT_NE(vk, nullptr);
+    if (!vk->available() || !vk->initialize(128, 128, "rhi-vk-pom-a"))
+        GTEST_SKIP() << "no Vulkan on this machine";
+    std::vector<unsigned char> vkPom(128 * 128 * 4);
+    ASSERT_TRUE(vk->renderOffscreenScene(128, 128, makeScene(0), vkPom.data()));
+    vk->shutdown();
+
+    // --- Vulkan: flat control ---
+    auto vkFlat = RHI::createRHI(RHI::GraphicsAPI::Vulkan);
+    ASSERT_NE(vkFlat, nullptr);
+    ASSERT_TRUE(vkFlat->initialize(128, 128, "rhi-vk-pom-b"));
+    std::vector<unsigned char> vkFlatPx(128 * 128 * 4);
+    ASSERT_TRUE(vkFlat->renderOffscreenScene(128, 128, makeScene(255), vkFlatPx.data()));
+    vkFlat->shutdown();
+
+    ASSERT_FALSE(glPom.empty());  ASSERT_FALSE(vkPom.empty());
+
+    auto sumDiff = [](const std::vector<unsigned char>& a,
+                      const std::vector<unsigned char>& b) -> int {
+        int d = 0;
+        for (size_t i = 0; i < a.size() && i < b.size(); ++i)
+            d += abs((int)a[i] - (int)b[i]);
+        return d;
+    };
+
+    // Activity: on each API, height-bearing POM must displace UVs vs flat control.
+    EXPECT_GT(sumDiff(glPom, glFlatPx), 5000) << "GL: POM must displace sampled UVs vs flat";
+    EXPECT_GT(sumDiff(vkPom, vkFlatPx), 5000) << "VK: POM must displace sampled UVs vs flat";
+
+    // Parity: identical POM math -> identical shifted row pattern on both APIs.
+    const unsigned char* glC = CenterPixel(glPom.data(), 128, 128);
+    const unsigned char* vkC = CenterPixel(vkPom.data(), 128, 128);
+    float centerMax = 0.0f;
+    for (int ch = 0; ch < 3; ++ch) {
+        const float d = fabsf((float)glC[ch] - (float)vkC[ch]);
+        if (d > centerMax) centerMax = d;
+    }
+    EXPECT_LE(centerMax, 8.0f) << "GL/Vk POM center must match (diff=" << centerMax << ")";
+    EXPECT_EQ(IsLitRed(glC), IsLitRed(vkC))
+        << "center lit-red state must agree (gl=" << (int)glC[0] << "," << (int)glC[1]
+        << "," << (int)glC[2] << " vk=" << (int)vkC[0] << "," << (int)vkC[1] << ","
+        << (int)vkC[2] << ")";
+    EXPECT_NEAR(CountColor(glPom.data(), 128, 128, IsLitRed),
+                CountColor(vkPom.data(), 128, 128, IsLitRed), 100)
+        << "GL/Vk lit-red counts must match within row-shift jitter";
+}
+
+TEST(RHI, VulkanBackend_PbrTerrainSplatBlendsLayers) {
+    // 4-layer terrain splat (pbr_terrain.frag): blends 4 layer textures by an
+    // RGBA control map. This proves the RHI splat path actually SAMPLES the
+    // layer textures — a 2-layer scene (blue + yellow) rendered through the
+    // terrain shader must come out blue on the red-control half and yellow on
+    // the green-control half, NEVER red/green (the control-map channels would
+    // only show if the layer textures were ignored). Layer alphas are 255
+    // (flat) so POM is a no-op and the test reduces to a pure blend check.
+    auto makeScene = []() -> RHI::OffscreenScene {
+        const int TW = 8, TH = 8;
+        RHI::OffscreenMesh mesh = MakeQuadMesh({});
+
+        // Layer 0 = pure blue, Layer 1 = pure yellow. Layers 2/3 left empty
+        // (-> bindless white slot 0; their weights are 0 so they never blend).
+        RHI::OffscreenMesh::SplatLayer l0, l1;
+        l0.textureWidth = l0.textureHeight = 1;
+        l0.texturePixels = std::vector<uint8_t>{   0,   0, 255, 255 };  // blue
+        l1.textureWidth = l1.textureHeight = 1;
+        l1.texturePixels = std::vector<uint8_t>{ 255, 255,   0, 255 };  // yellow
+        mesh.splatLayers.push_back(l0);
+        mesh.splatLayers.push_back(l1);
+        mesh.splatLayers.emplace_back();   // empty -> white fallback
+        mesh.splatLayers.emplace_back();
+
+        // Control map (RGBA): left half = red (weight for blue), right half =
+        // green (weight for yellow). b/a channels are 0 everywhere.
+        mesh.textureWidth  = TW; mesh.textureHeight = TH;
+        mesh.texturePixels.resize((size_t)TW * TH * 4);
+        for (int y = 0; y < TH; ++y)
+            for (int x = 0; x < TW; ++x) {
+                unsigned char* p = &mesh.texturePixels[(size_t)(y * TW + x) * 4];
+                if (x < TW / 2) { p[0] = 255; p[1] = 0;   p[2] = 0; }   // red  -> blue
+                else            { p[0] = 0;   p[1] = 255; p[2] = 0; }   // green -> yellow
+                p[3] = 255;
+            }
+
+        RHI::OffscreenInstance inst{};
+        const RHI::Mat4 m = RHI::mat4TranslateScale(0.0f, 0.0f, -4.0f, 4.0f);
+        std::memcpy(inst.model, m.m, sizeof(m.m));
+        inst.color[0] = inst.color[1] = inst.color[2] = inst.color[3] = 1.0f;
+        mesh.instances.push_back(inst);
+
+        RHI::OffscreenScene scene;
+        scene.camera.eye[0]    = 0.0f; scene.camera.eye[1] = 0.0f; scene.camera.eye[2] = 0.0f;
+        scene.camera.target[0] = 0.0f; scene.camera.target[1] = 0.0f; scene.camera.target[2] = -4.0f;
+        scene.camera.fovDeg    = 60.0f;
+        scene.camera.farPlane  = 100.0f;
+        scene.clearColor[0] = scene.clearColor[1] = scene.clearColor[2] = 0.0f;
+        scene.clearColor[3] = 1.0f;
+        scene.pbrEnabled       = true;
+        scene.meshes.push_back(mesh);
+        return scene;
+    };
+
+    auto vk = RHI::createRHI(RHI::GraphicsAPI::Vulkan);
+    ASSERT_NE(vk, nullptr);
+    if (!vk->available() || !vk->initialize(128, 128, "rhi-vk-splat"))
+        GTEST_SKIP() << "no Vulkan on this machine";
+    std::vector<unsigned char> px((size_t)128 * 128 * 4);
+    ASSERT_TRUE(vk->renderOffscreenScene(128, 128, makeScene(), px.data()));
+    vk->shutdown();
+
+    // Left half: control=red -> blue layer dominates (B > R).
+    // Right half: control=green -> yellow layer dominates (R>G and R>B).
+    int leftB = 0, leftR = 0, rightR = 0, rightG = 0, rightB = 0;
+    const int W = 128, H = 128;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const int i = (y * W + x) * 4;
+            if (x < W / 2) { leftR += px[i];   leftB += px[i + 2]; }
+            else           { rightR += px[i]; rightG += px[i + 1]; rightB += px[i + 2]; }
+        }
+    EXPECT_GT(leftB, leftR) << "left (red control) must render the BLUE layer (B=" << leftB << ", R=" << leftR << ")";
+    EXPECT_GT(rightR, rightB) << "right (green control) must render YELLOW: R>B (R=" << rightR << ", B=" << rightB << ")";
+    EXPECT_GT(rightG, rightB) << "right (green control) must render YELLOW: G>B (G=" << rightG << ", B=" << rightB << ")";
+}
+
+TEST(RHI, VulkanBackend_DeferredGBufferLighting) {
+    // Deferred parity: the Vulkan RHI renders a 2-attachment G-Buffer (material
+    // only: albedo + normal/roughness) then a fullscreen directional-lighting
+    // pass — closing the "Vulkan is forward-only" gap vs the GL deferred
+    // RenderPipeline. Headless (no swapchain): read back the G-Buffer albedo
+    // AND the final lit color and assert they differ, proving the separate
+    // lighting pass modulated the pure material.
+    auto vk = RHI::createVulkanRHI();
+    ASSERT_NE(vk, nullptr);
+    if (!vk->available() || !vk->initialize(128, 128, "rhi-deferred"))
+        GTEST_SKIP() << "no Vulkan on this machine";
+
+    const int W = 128, H = 128;
+    RHI::OffscreenScene scene = QuadScene(0.0f, -4.0f, 3.0f, 1.0f, 0.1f, 0.1f);
+    scene.pbrEnabled = true;           // red quad through the pbr material path
+    scene.clearColor[3] = 1.0f;        // opaque background
+
+    std::vector<unsigned char> litPx((size_t)W * H * 4);
+    std::vector<unsigned char> gbAlbedo((size_t)W * H * 4);
+    ASSERT_TRUE(vk->renderOffscreenScene(W, H, scene, litPx.data(),
+                                         nullptr, /*deferred=*/true, gbAlbedo.data()));
+
+    const unsigned char* gbC  = CenterPixel(gbAlbedo.data(), W, H);
+    const unsigned char* litC = CenterPixel(litPx.data(), W, H);
+
+    // G-Buffer albedo == the PURE unlit quad color (material pass only).
+    EXPECT_TRUE(IsRed(gbC)) << "G-Buffer albedo must be the pure unlit red quad - got ("
+                            << (int)gbC[0] << "," << (int)gbC[1] << "," << (int)gbC[2] << ")";
+    EXPECT_GT(CountColor(gbAlbedo.data(), W, H, IsRed), 4000)
+        << "G-Buffer material pass must fill the quad region with pure albedo";
+
+    // Final lit color is the red quad DIMMED by the directional light (N·L<1 on
+    // the +Z face) plus ambient — so it drops below the pure-red threshold. This
+    // proves a SEPARATE lighting pass modulated the G-Buffer, i.e. the deferred
+    // geometry->lighting pipeline ran (not a flat forward composite).
+    EXPECT_FALSE(IsRed(litC)) << "deferred lit center must be dimmed below pure-red by lighting - got ("
+                              << (int)litC[0] << "," << (int)litC[1] << "," << (int)litC[2] << ")";
+
+    // G-Buffer albedo intensity must be HIGHER than the lit output: the lighting
+    // pass reduced reflectance vs the pure material buffer.
+    const int gbSum  = gbC[0] + gbC[1] + gbC[2];
+    const int litSum  = litC[0] + litC[1] + litC[2];
+    EXPECT_GT(gbSum, litSum)
+        << "lighting pass must reduce intensity vs the pure G-Buffer albedo (gb="
+        << gbSum << ", lit=" << litSum << ")";
+
+    vk->shutdown();
+}
+
+TEST(RHI, VulkanBackend_SkinnedMeshDeformsByBonePalette) {
+    // Proves the skinned vertex stage (pbr_skinned.vert + bone SSBO set=1)
+    // actually moves vertices: a quad weighted 100% to bone1 renders centered
+    // when bone1 = identity, and shifts off-screen when bone1 = translate(+X5).
+    // A pipeline that ignored the bone palette would fail the second assertion.
+    auto vk = RHI::createRHI(RHI::GraphicsAPI::Vulkan);
+    ASSERT_NE(vk, nullptr);
+    if (!vk->available() || !vk->initialize(64, 64, "rhi-vk-skinned")) {
+        GTEST_SKIP() << "Vulkan unavailable (glfwInit/headless)";
+    }
+
+    std::vector<unsigned char> px(128 * 128 * 4);
+
+    // Camera: eye(0,0,0) -> target(0,0,-4), fov60 (same framing as the quad tests).
+    RHI::OffscreenScene scene;
+    scene.camera.eye[0] = 0; scene.camera.eye[1] = 0; scene.camera.eye[2] = 0;
+    scene.camera.target[0] = 0; scene.camera.target[1] = 0; scene.camera.target[2] = -4.0f;
+    scene.camera.fovDeg = 60.0f;
+    scene.pbrEnabled = true;
+
+    RHI::OffscreenInstance inst{};
+    const RHI::Mat4 m = RHI::mat4TranslateScale(0.0f, 0.0f, -4.0f, 3.0f); // z=-4, scale 3
+    std::memcpy(inst.model, m.m, sizeof(m.m));
+    std::memcpy(inst.prevModel, m.m, sizeof(m.m));
+    inst.color[0] = 1.0f; inst.color[1] = 0.1f; inst.color[2] = 0.1f; inst.color[3] = 1.0f;
+
+    RHI::OffscreenMesh quad = MakeQuadMesh({inst});
+    quad.skinned = true;
+    quad.jointCount = 2;
+    // Every vertex is 100% influenced by bone1 (index 1).
+    quad.boneIndices = {1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0};
+    quad.boneWeights = {1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0};
+    const std::vector<float> id = {
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   // bone0 = identity
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1    // bone1 = identity
+    };
+    const std::vector<float> translateX = {
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   // bone0 = identity
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 5,0,0,1    // bone1 = translate +X5 (col-major)
+    };
+
+    // CONTROL: bone1 = identity -> quad stays centered -> center is lit red
+    // (PBR-cooked, so dimmer than IsRed -- use IsLitRed; matches the deferred
+    // test's ~ (85,32,36) lit value).
+    scene.meshes.clear(); scene.meshes.push_back(quad);
+    scene.meshes[0].jointPalette = id;
+    ASSERT_TRUE(vk->renderOffscreenScene(128, 128, scene, px.data()))
+        << "skinned identity-bone render failed";
+    const unsigned char* ctrl = CenterPixel(px.data(), 128, 128);
+    EXPECT_TRUE(IsLitRed(ctrl))
+        << "skinned (identity bone) center must be lit red - got ("
+        << (int)ctrl[0] << "," << (int)ctrl[1] << "," << (int)ctrl[2] << ")";
+    EXPECT_GT(CountColor(px.data(), 128, 128, IsLitRed), 4000)
+        << "skinned identity bone must fill the center";
+
+    // TEST: bone1 = translate(+X5) -> quad moves off-screen right -> center NOT red.
+    scene.meshes.clear(); scene.meshes.push_back(quad);
+    scene.meshes[0].jointPalette = translateX;
+    ASSERT_TRUE(vk->renderOffscreenScene(128, 128, scene, px.data()))
+        << "skinned translate-bone render failed";
+    const unsigned char* moved = CenterPixel(px.data(), 128, 128);
+    EXPECT_FALSE(IsLitRed(moved))
+        << "skinned (bone1 +X5) center must NOT be lit red - bone transform did not move the quad - got ("
+        << (int)moved[0] << "," << (int)moved[1] << "," << (int)moved[2] << ")";
+
+    vk->shutdown();
+}
+
+TEST(RHI, GLAndVulkanRenderIdenticalSkinnedScene) {
+    // test.cpp baseline renders the play character as a skinned Model
+    // (Model::Draw + animator). Verifies the GL offscreen RHI applies the bone
+    // palette IDENTICALLY to the Vulkan skinned stage (pbr_skinned.vert) by
+    // rendering an identically-authored skinned quad on BOTH backends and
+    // comparing center pixels + region counts:
+    //   * bone1 = identity  -> quad centered -> both lit red (PBR-cooked)
+    //   * bone1 = translate(+X5) -> quad shifts off-screen -> both clear
+    // A GL backend that ignored mesh.skinned would keep the quad centered under
+    // the translate bone, diverging from Vulkan (and failing EXPECT_FALSE below).
+    RHI::OffscreenScene scene;
+    scene.camera.eye[0] = 0; scene.camera.eye[1] = 0; scene.camera.eye[2] = 0;
+    scene.camera.target[0] = 0; scene.camera.target[1] = 0; scene.camera.target[2] = -4.0f;
+    scene.camera.fovDeg = 60.0f;
+    scene.pbrEnabled = true;
+
+    RHI::OffscreenInstance inst{};
+    const RHI::Mat4 m = RHI::mat4TranslateScale(0.0f, 0.0f, -4.0f, 3.0f);
+    std::memcpy(inst.model, m.m, sizeof(m.m));
+    std::memcpy(inst.prevModel, m.m, sizeof(m.m));
+    inst.color[0] = 1.0f; inst.color[1] = 0.1f; inst.color[2] = 0.1f; inst.color[3] = 1.0f;
+
+    RHI::OffscreenMesh quad = MakeQuadMesh({inst});
+    quad.skinned = true;
+    quad.jointCount = 2;
+    // Every vertex is 100% influenced by bone1 (index 1); bone0 unused.
+    quad.boneIndices = {1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0};
+    quad.boneWeights = {1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0};
+    const std::vector<float> identity = {
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    const std::vector<float> translateX = {
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 5,0,0,1};
+
+    std::vector<unsigned char> glId(128 * 128 * 4), glTx(128 * 128 * 4);
+    {
+        auto gl = RHI::createRHI(RHI::GraphicsAPI::OpenGL);
+        ASSERT_NE(gl, nullptr);
+        ASSERT_TRUE(gl->initialize(64, 64, "rhi-skin-parity-gl"));
+        scene.meshes.clear();
+        RHI::OffscreenMesh q0 = quad; q0.jointPalette = identity;
+        scene.meshes.push_back(q0);
+        ASSERT_TRUE(gl->renderOffscreenScene(128, 128, scene, glId.data()));
+        scene.meshes.clear();
+        RHI::OffscreenMesh q1 = quad; q1.jointPalette = translateX;
+        scene.meshes.push_back(q1);
+        ASSERT_TRUE(gl->renderOffscreenScene(128, 128, scene, glTx.data()));
+        gl->shutdown();
+    }
+
+    std::vector<unsigned char> vkId(128 * 128 * 4), vkTx(128 * 128 * 4);
+    {
+        auto vk = RHI::createRHI(RHI::GraphicsAPI::Vulkan);
+        ASSERT_NE(vk, nullptr);
+        if (!vk->available() || !vk->initialize(64, 64, "rhi-skin-parity-vk")) {
+            GTEST_SKIP() << "no Vulkan on this machine";
+        }
+        scene.meshes.clear();
+        RHI::OffscreenMesh q0 = quad; q0.jointPalette = identity;
+        scene.meshes.push_back(q0);
+        ASSERT_TRUE(vk->renderOffscreenScene(128, 128, scene, vkId.data()));
+        scene.meshes.clear();
+        RHI::OffscreenMesh q1 = quad; q1.jointPalette = translateX;
+        scene.meshes.push_back(q1);
+        ASSERT_TRUE(vk->renderOffscreenScene(128, 128, scene, vkTx.data()));
+        vk->shutdown();
+    }
+
+    // CONTROL: identity bone -> centered lit red on BOTH backends.
+    const unsigned char* glC = CenterPixel(glId.data(), 128, 128);
+    const unsigned char* vkC = CenterPixel(vkId.data(), 128, 128);
+    EXPECT_TRUE(IsLitRed(glC))
+        << "GL skinned identity center must be lit red - got ("
+        << (int)glC[0] << "," << (int)glC[1] << "," << (int)glC[2] << ")";
+    EXPECT_TRUE(IsLitRed(vkC))
+        << "Vulkan skinned identity center must be lit red - got ("
+        << (int)vkC[0] << "," << (int)vkC[1] << "," << (int)vkC[2] << ")";
+    for (int ch = 0; ch < 3; ++ch)
+        EXPECT_NEAR(glC[ch], vkC[ch], 8);
+    EXPECT_NEAR(CountColor(glId.data(), 128, 128, IsLitRed),
+                CountColor(vkId.data(), 128, 128, IsLitRed), 100);
+
+    // TEST: translate(+X5) bone -> quad shifts off-screen on BOTH backends.
+    const unsigned char* glT = CenterPixel(glTx.data(), 128, 128);
+    const unsigned char* vkT = CenterPixel(vkTx.data(), 128, 128);
+    EXPECT_FALSE(IsLitRed(glT))
+        << "GL skinned translate center must NOT be red - bone did not move it - got ("
+        << (int)glT[0] << "," << (int)glT[1] << "," << (int)glT[2] << ")";
+    EXPECT_FALSE(IsLitRed(vkT))
+        << "Vulkan skinned translate center must NOT be red - bone did not move it - got ("
+        << (int)vkT[0] << "," << (int)vkT[1] << "," << (int)vkT[2] << ")";
+    for (int ch = 0; ch < 3; ++ch)
+        EXPECT_NEAR(glT[ch], vkT[ch], 8);
+    EXPECT_NEAR(CountColor(glTx.data(), 128, 128, IsLitRed),
+                CountColor(vkTx.data(), 128, 128, IsLitRed), 100);
+}
+
+TEST(RHI, GLAndVulkanRenderIdenticalDeferredScene) {
+    // Mirrors VulkanBackend_DeferredGBufferLighting on BOTH backends: the GL
+    // offscreen deferred path (Phase 3d: G-Buffer -> lighting) must produce the
+    // same lit pixels + G-Buffer albedo as Vulkan, closing the "Vulkan deferred
+    // gap vs the GL deferred RenderPipeline (test.cpp)" parity hole.
+    //   * G-Buffer albedo == pure unlit red quad (IsRed) on both
+    //   * final lit == dimmed (Lambert) on both (lighting cut reflectance)
+    //   * GL center pixel + region counts must match Vulkan within tolerance
+    const int W = 128, H = 128;
+    RHI::OffscreenScene scene = QuadScene(0.0f, -4.0f, 3.0f, 1.0f, 0.1f, 0.1f);
+    scene.pbrEnabled = true;
+    scene.clearColor[3] = 1.0f;
+
+    std::vector<unsigned char> glLit(W * H * 4), glGb(W * H * 4);
+    {
+        auto gl = RHI::createRHI(RHI::GraphicsAPI::OpenGL);
+        ASSERT_NE(gl, nullptr);
+        ASSERT_TRUE(gl->initialize(64, 64, "rhi-deferred-gl"));
+        ASSERT_TRUE(gl->renderOffscreenScene(W, H, scene, glLit.data(),
+                                              nullptr, /*deferred=*/true, glGb.data()))
+            << "GL offscreen deferred render failed (shaders/FBO?)";
+        gl->shutdown();
+    }
+
+    std::vector<unsigned char> vkLit(W * H * 4), vkGb(W * H * 4);
+    {
+        auto vk = RHI::createRHI(RHI::GraphicsAPI::Vulkan);
+        ASSERT_NE(vk, nullptr);
+        if (!vk->available() || !vk->initialize(64, 64, "rhi-deferred-vk"))
+            GTEST_SKIP() << "no Vulkan on this machine";
+        ASSERT_TRUE(vk->renderOffscreenScene(W, H, scene, vkLit.data(),
+                                              nullptr, /*deferred=*/true, vkGb.data()));
+        vk->shutdown();
+    }
+
+    const unsigned char* glGbC = CenterPixel(glGb.data(), W, H);
+    const unsigned char* vkGbC = CenterPixel(vkGb.data(), W, H);
+    const unsigned char* glLitC = CenterPixel(glLit.data(), W, H);
+    const unsigned char* vkLitC = CenterPixel(vkLit.data(), W, H);
+
+    // G-Buffer albedo == pure unlit red quad on both.
+    EXPECT_TRUE(IsRed(glGbC))
+        << "GL deferred G-Buffer albedo must be pure red - got ("
+        << (int)glGbC[0] << "," << (int)glGbC[1] << "," << (int)glGbC[2] << ")";
+    EXPECT_TRUE(IsRed(vkGbC))
+        << "Vulkan deferred G-Buffer albedo must be pure red - got ("
+        << (int)vkGbC[0] << "," << (int)vkGbC[1] << "," << (int)vkGbC[2] << ")";
+
+    // Final lit color dimmed by the Lambert lighting pass on both.
+    EXPECT_FALSE(IsRed(glLitC))
+        << "GL deferred lit center must be dimmed below pure red - got ("
+        << (int)glLitC[0] << "," << (int)glLitC[1] << "," << (int)glLitC[2] << ")";
+    EXPECT_FALSE(IsRed(vkLitC))
+        << "Vulkan deferred lit center must be dimmed below pure red - got ("
+        << (int)vkLitC[0] << "," << (int)vkLitC[1] << "," << (int)vkLitC[2] << ")";
+
+    // Lighting reduced intensity vs the pure G-Buffer on both.
+    EXPECT_GT(glGbC[0] + glGbC[1] + glGbC[2], glLitC[0] + glLitC[1] + glLitC[2]);
+    EXPECT_GT(vkGbC[0] + vkGbC[1] + vkGbC[2], vkLitC[0] + vkLitC[1] + vkLitC[2]);
+
+    // Cross-backend parity: center pixel + region counts.
+    for (int ch = 0; ch < 3; ++ch) {
+        EXPECT_NEAR(glLitC[ch], vkLitC[ch], 8);
+        EXPECT_NEAR(glGbC[ch], vkGbC[ch], 8);
+    }
+    EXPECT_NEAR(CountColor(glLit.data(), W, H, IsLitRed),
+                CountColor(vkLit.data(), W, H, IsLitRed), 100);
+    EXPECT_NEAR(CountColor(glGb.data(), W, H, IsRed),
+                CountColor(vkGb.data(), W, H, IsRed), 100);
 }
 
 } // namespace

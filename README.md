@@ -7,7 +7,7 @@
 ![Vulkan](https://img.shields.io/badge/Vulkan-1.0-purple)
 ![FSR3](https://img.shields.io/badge/FSR3-EASU%2BRCAS-orange)
 ![Platform](https://img.shields.io/badge/Platform-Linux-6f42c1)
-![Tests](https://img.shields.io/badge/Tests-731%20passing%20across%2099%20suites-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-899%20passing%20of%20905%20across%20143%20suites-yellowgreen)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 **lightweight 3D engine core** built for scalability and high-performance
@@ -21,8 +21,8 @@ editor UI composited on top) — the two backends render identical scenes to
 identical pixels, verified headless via offscreen readback.
 
 The repository ships as a single make target: `make` builds `bin/test_runner`
-**and** `bin/engine`. `make run` first runs the **entire test suite (731 tests /
-99 suites) as a self-check**, then boots the full engine (renderer, terrain world,
+**and** `bin/engine`. `make run` first runs the **entire test suite (905 tests /
+143 suites) as a self-check**, then boots the full engine (renderer, terrain world,
 physics, play-mode character with motion matching, follow camera, demo recorder,
 GPU profiler and GPS simulation) and runs its main loop.
 
@@ -92,7 +92,7 @@ GPU profiler and GPS simulation) and runs its main loop.
 - **Debug rendering** — Skeleton debug, physics debug, trajectory overlay
 
 ### Engine Entry Point (`test.cpp`)
-- **Self-check gate** — runs all 731 unit + integration tests (99 suites) before boot; refuses to boot on failure
+- **Self-check gate** — runs all 905 unit + integration tests (143 suites) before boot; refuses to boot on failure
 - **Play mode** — third-person character with locomotion FSM + motion matching + foot IK on live terrain
 - **Scripted cinematic demo** — idle → walk → run → jump → return loop (`CinematicDemo`)
 - **Demo recorder** — keyframe camera path recording/playback (`DemoRecorder`)
@@ -123,7 +123,7 @@ make editor     # Also build bin/editor_app (ImGui editor application)
 make engine     # Build just bin/engine (self-check + engine entry point)
 ```
 
-`make` (default) builds **both** the test runner and the engine app. The engine app's `main` lives in `test.cpp`; it runs the 731-test self-check first, then boots the engine. `make editor` additionally builds `src/editor_main.cpp` → `bin/editor_app`.
+`make` (default) builds **both** the test runner and the engine app. The engine app's `main` lives in `test.cpp`; it runs the 905-test self-check first, then boots the engine. `make editor` additionally builds `src/editor_main.cpp` → `bin/editor_app`.
 
 ### Run the Engine (interactive)
 
@@ -133,7 +133,7 @@ make run            # build (if needed) + run bin/engine
 ./bin/engine --graphics vulkan   # force high-quality Vulkan backend (next launch)
 ```
 
-This builds `bin/engine`, runs the full 731-test self-check, and — if everything
+This builds `bin/engine`, runs the full 905-test self-check, and — if everything
 passes — opens the engine window. Boot into the scripted cinematic demo; press any
 movement key to take control.
 
@@ -163,7 +163,7 @@ make editor   # builds bin/editor_app (ImGui editor, own entry point)
 ### Run Tests
 
 ```bash
-make test        # run all 731 tests across 99 suites
+make test        # run all 905 tests across 143 suites
 make test-list   # list every test
 ```
 
@@ -172,11 +172,13 @@ make test-list   # list every test
 ```bash
 make              # Debug build (default, -g -O0 -DDEBUG)
 make MODE=release # Release build (-O2 -DNDEBUG)
+make release      # Release build of bin/release/editor_app (separate build tree)
 make MODE=asan    # AddressSanitizer build (memory debugging)
 make test-memory-debug  # ASan + LeakSanitizer test run
 ```
 
 > Switching `MODE` reuses `build/` — run `make clean` first when changing modes.
+> `make release` uses its own `build/release/` + `bin/release/` trees and leaves the debug build intact.
 
 ### Standalone Verification Apps
 
@@ -188,7 +190,7 @@ These are small, self-contained programs built from `tests/` and ship in `bin/`:
 | `make geoterrain-test` | `bin/geoterrain_test` | GeoTerrain Phase 5 terrain-integration demo |
 | `make test-terrain-pipeline` | — (gtest filter) | Heightfield sampling + RVT-baking pipeline tests |
 | `make repro_static_destruction` | `bin/repro_static_destruction` | Static-destruction crash regression guard (SIGSEGV = regression) |
-| `make bench_soa_cache` | `bin/bench_soa_cache` | Headless micro-benchmark (NOT part of the 731-gate) |
+| `make bench_soa_cache` | `bin/bench_soa_cache` | Headless micro-benchmark (NOT part of the 905-gate) |
 
 The terrain-pipeline regression guard (`geoterrain-test` / `repro_static_destruction`)
 covers the terrain heightfield + world-object asset-invariant suites.
@@ -230,7 +232,7 @@ boneSystem/       Skeleton definitions, bone debug rendering
 cameraSystem/     ThirdPersonCamera, CameraController, cinematic demo script
 components/       Core entity/component definitions
 demo/             Demo recorder/player, demo configuration
-docs/             ARCHITECTURE.md, RENDERING_UPGRADES.md, TROUBLESHOOTING.md
+docs/             ARCHITECTURE.md, TROUBLESHOOTING.md, notes/ (per-system design notes)
 ecs/              Entity-Component-System (archetypes, blueprints, relationships, events, jobs)
 editor/           ImGui editor, PlayModeController, EditorApplication, render pipeline, world manager
 external/         Third-party libraries (Dear ImGui, JetBrains Mono)
@@ -247,7 +249,7 @@ renderer/         Renderer, GPU profilers, debug rendering, post-processing, sha
 rhi/              Render Hardware Interface: RHI.h + OpenGL/Vulkan backends, GLSL→SPIR-V shaders
 shaderSystem/     Shader loading, skybox, terrain splat, PBR, post-processing
 src/              Editor application main (editor_main.cpp), renderer GLAD loader
-tests/            Google Test suite (unit + integration; 731 tests / 99 suites)
+tests/            Google Test suite (unit + integration; 905 tests / 143 suites)
 tools/            Utility scripts (vtf_to_jpg.py)
 utils/            FBXLoader, ModelPlacer helpers
 world/            Terrain, vegetation, world objects
@@ -258,14 +260,15 @@ build/            Object files + SPIR-V shaders (generated)
 ```
 
 **Entry points**
-- `test.cpp` — full engine entry point (`make run` / `make engine`): runs the 731-test self-check, then boots the engine main loop.
+- `test.cpp` — full engine entry point (`make run` / `make engine`): runs the 905-test self-check, then boots the engine main loop.
 - `src/editor_main.cpp` — ImGui editor application entry point (`make editor`).
 - `tests/test_main.cpp` — Google Test `main()` for the test runner (`make test`).
 
 **Runtime config**
-- `graphics_api.cfg` — persisted RHI backend toggle (`opengl` | `vulkan`).
+- `graphics_api.cfg` (repo root) — persisted RHI backend toggle (`opengl` | `vulkan`).
 - `config/cvars.ini` — persisted CVar overrides (lighting, fog, sun …).
-- `scene.json` — last-saved scene (entity/transform layout).
+- `config/world_objects.json` — world object placement data.
+- `scene.json` (repo root) — last-saved scene (entity/transform layout).
 - `imgui.ini` / `engine_ui.ini` — editor UI layout + panel state.
 
 ---
@@ -300,11 +303,15 @@ build/            Object files + SPIR-V shaders (generated)
 
 - **[Architecture](docs/ARCHITECTURE.md)** — layered system map, entry points, the
   frame loop, per-system internals, and data flow (input → motion matching → render).
-- **[Rendering Upgrades](docs/RENDERING_UPGRADES.md)** — the PBR / shadow / post-FX
-  pipeline and how it layers onto the RHI.
 - **[Troubleshooting](docs/TROUBLESHOOTING.md)** — missing dependencies, self-check
   failures, the `ASSIMP ERROR` asset warnings, headless runs, crashes (`crash.log`),
   and CI issues.
+- **`docs/notes/`** — per-system design and investigation notes (animation,
+  camera, lighting, motion matching, memory, rendering, geo, physics, UI).
+
+> Test status: the last full run on 2026-12-22 reported **899 passed and 6 failed**
+> out of 905 tests (143 suites). See [AUDIT_REPORT.md](AUDIT_REPORT.md) for the
+> open findings.
 
 ## 📝 License
 

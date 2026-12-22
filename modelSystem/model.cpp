@@ -210,6 +210,30 @@ Model::Model(const std::string &path)
     if (!path.empty()) {
         loadModel(path);
         calculateBoundingVolumes();
+
+        // CRITICAL FIX: propagate the loaded albedo texture into the mesh's
+        // texture list. Mesh::Draw binds meshes[i].textures as texture_diffuse1
+        // (the FS samples it), but the meshes were created above WITHOUT textures,
+        // so models loaded via the sync path drew with zero bound textures and the
+        // fragment shader sampled whatever was still on unit 0 - causing dark/incorrect
+        // texture appearance.
+        for (size_t meshIdx = 0; meshIdx < meshes.size() && meshIdx < meshMaterials.size(); ++meshIdx) {
+            const auto& mat = meshMaterials[meshIdx];
+            auto pushTex = [&](unsigned int id, unsigned int fallback, const char* typeStr, Texture::Type ttype) {
+                unsigned int texId = (id != 0) ? id : fallback;
+                if (texId != 0) {
+                    Texture tex;
+                    tex.id = texId;
+                    tex.type = typeStr;
+                    tex.textureType = ttype;
+                    meshes[meshIdx].textures.push_back(tex);
+                }
+            };
+            pushTex(mat.albedoMap, DefaultTexture::GetGreyTexture(), "diffuse", Texture::Type::DIFFUSE);
+            pushTex(mat.normalMap, DefaultTexture::GetFlatNormalTexture(), "normal", Texture::Type::NORMAL);
+            pushTex(mat.roughnessMap, DefaultTexture::GetGreyTexture(), "roughness", Texture::Type::ROUGHNESS);
+            pushTex(mat.aoMap, DefaultTexture::GetWhiteTexture(), "ao", Texture::Type::AO);
+        }
     }
 
     if (debugOutput) {
@@ -915,7 +939,7 @@ void Model::setupFromAsyncData(std::unique_ptr<AsyncModelData> data, std::string
         
         // Set default textures if needed
         if (!mat.hasAlbedoMap) { mat.albedoMap = DefaultTexture::GetGreyTexture(); mat.hasAlbedoMap = true; }
-        if (!mat.hasNormalMap) { mat.normalMap = DefaultTexture::GetWhiteTexture(); mat.hasNormalMap = true; }
+        if (!mat.hasNormalMap) { mat.normalMap = DefaultTexture::GetFlatNormalTexture(); mat.hasNormalMap = true; }
         if (!mat.hasMetallicMap) { mat.metallicMap = DefaultTexture::GetGreyTexture(); mat.hasMetallicMap = true; }
         if (!mat.hasRoughnessMap) { mat.roughnessMap = DefaultTexture::GetGreyTexture(); mat.hasRoughnessMap = true; }
         if (!mat.hasAOMap) { mat.aoMap = DefaultTexture::GetGreyTexture(); mat.hasAOMap = true; }

@@ -1,21 +1,26 @@
 #include "FootPlantingSystem.h"
 #include "../animationSystem/Animator.h"
 #include <iostream>
+#include <cmath>
 
 FootPlantingSystem::FootPlantingSystem() {}
 
 void FootPlantingSystem::Initialize(const Skeleton* skeleton) {
     if (!skeleton) return;
     
-    // Find foot and toe bones
+    // Find foot and toe bones - try both lowercase and capitalized names (FBX vs mixamorig)
     leftFoot.footBone = skeleton->GetBoneIndex("leftfoot");
+    if (leftFoot.footBone < 0) leftFoot.footBone = skeleton->GetBoneIndex("LeftFoot");
     leftFoot.toeBone = skeleton->GetBoneIndex("lefttoebase");
-    
+    if (leftFoot.toeBone < 0) leftFoot.toeBone = skeleton->GetBoneIndex("LeftToeBase");
+
     rightFoot.footBone = skeleton->GetBoneIndex("rightfoot");
+    if (rightFoot.footBone < 0) rightFoot.footBone = skeleton->GetBoneIndex("RightFoot");
     rightFoot.toeBone = skeleton->GetBoneIndex("righttoebase");
-    
+    if (rightFoot.toeBone < 0) rightFoot.toeBone = skeleton->GetBoneIndex("RightToeBase");
+
     initialized = (leftFoot.footBone >= 0 && rightFoot.footBone >= 0);
-    
+
     if (initialized) {
         std::cout << "[FootPlantingSystem] Initialized: Left=" << leftFoot.footBone
                   << ", Right=" << rightFoot.footBone << "\n";
@@ -28,13 +33,16 @@ void FootPlantingSystem::Update(const glm::vec3& leftFootPos,
                                  const glm::vec3& rightFootPos,
                                  const glm::vec3& leftFootVel,
                                  const glm::vec3& rightFootVel,
-                                 float groundHeight,
+                                 float leftGroundHeight,
+                                 float rightGroundHeight,
                                  const MotionMatchingConfig& config,
                                  float dt) {
     if (!initialized) return;
     
-    leftFoot.Update(leftFootPos, leftFootVel, groundHeight, config, dt);
-    rightFoot.Update(rightFootPos, rightFootVel, groundHeight, config, dt);
+    // Each foot samples the terrain at its OWN (x, z), so a foot on a slope
+    // plants at the local ground height instead of the capsule origin's.
+    leftFoot.Update(leftFootPos, leftFootVel, leftGroundHeight, config, dt);
+    rightFoot.Update(rightFootPos, rightFootVel, rightGroundHeight, config, dt);
 }
 
 bool FootPlantingSystem::ShouldPlant(const glm::vec3& position,
@@ -166,9 +174,25 @@ void FootPlantingSystem::FootState::Update(
         if (signalIsActive || !isCloseToGround) {
             isLocked = false;
             releaseTimer = 0.10f; // Let the cooldown timer handle decay smoothly
+            plantTimer = 0.0f;    // Restart on the next plant
         } else {
             lockWeight = 1.0f;
             releaseTimer = 0.0f;
+            // How long this foot has been planted. Nothing ever advanced it, so
+            // GetIKTarget's plantTimer > 0.05 gate and ShouldRelease's minimum
+            // plant time were permanently false.
+            plantTimer += dt;
+
+            // TERRAIN CONTACT TRACKING: the anchor was snapped to the ground
+            // height sampled at plant time. Re-sample it every frame under the
+            // (stationary) foot and pull the anchor onto the surface, so a
+            // heightfield below a locked foot can never leave it sunk in or
+            // floating above the terrain. Smoothed to avoid seam pops.
+            const float targetY = groundHeight + plantHeightOffset;
+            if (std::fabs(plantedWorldPos.y - targetY) > 1e-4f) {
+                plantedWorldPos.y = glm::mix(plantedWorldPos.y, targetY,
+                                             1.0f - std::exp(-25.0f * dt));
+            }
 
             // FIX (forAnime.txt Fix 3): Standing Anchor Lock — when the
             // character is completely stationary (zero velocity, negligible
@@ -185,8 +209,12 @@ void FootPlantingSystem::FootState::Update(
             isLocked = true;
             lockWeight = 1.0f;
             plantedWorldPos = position;
-            plantedWorldPos.y = groundHeight; // Snap strictly to floor
+            // Preserve the ankle bone's natural height above the floor instead
+            // of snapping it down to groundHeight (that over-extends the leg).
+            plantHeightOffset = glm::clamp(position.y - groundHeight, -0.2f, 0.4f);
+            plantedWorldPos.y = groundHeight + plantHeightOffset;
             releaseTimer = 0.0f;
+            plantTimer = 0.0f;                // Fresh plant
         } else {
             if (releaseTimer > 0.0f) {
                 releaseTimer -= dt;
@@ -197,14 +225,15 @@ void FootPlantingSystem::FootState::Update(
         }
     }
 
-    UpdateDebug();
+    UpdateDebug(groundHeight);
 }
 
-void FootPlantingSystem::FootState::UpdateDebug() {
+void FootPlantingSystem::FootState::UpdateDebug(float groundHeight) {
     debug.isLocked = isLocked;
     debug.position = position;
     debug.plantedWorldPos = plantedWorldPos;
     debug.velocity = glm::length(velocity);
     debug.height = position.y;
     debug.plantTimer = plantTimer;
+    debug.contactError = plantedWorldPos.y - (groundHeight + plantHeightOffset);
 }

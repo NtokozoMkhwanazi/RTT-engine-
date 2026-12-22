@@ -356,4 +356,8 @@ struct MotionMatchingDebug {
     std::string lastSwitchFrom;      // previous clip of the most recent switch
     std::string lastSwitchTo;        // new clip of the most recent switch
     float trajectoryError{0.0f};     // chosen pose's path vs the predicted path
+
+    // Foot-IK pass timing (ms) published to the Animator debug profile so the
+    // editor profiler shows the complete motion-matching + leg-IK cost.
+    float applyFootIKTimeMs{0.0f};
 };

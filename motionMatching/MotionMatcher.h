@@ -2,7 +2,6 @@
 #include "MotionMatchingTypes.h"
 #include "MotionDatabase.h"
 #include "TrajectoryPredictor.h"
-#include "FootPlantingSystem.h"
 #include "MotionKDTree.h"
 #include "../animationSystem/Animator.h"
 #include "../animationSystem/AnimationStateMachine.h"
@@ -382,18 +381,15 @@ public:
     // per-foot ground-normal tilt (todo Part 3, Option A). Set by AnimatedCharacter.
     void SetTerrainFn(const std::function<float(float,float)>& fn) { m_terrainFn = fn; }
 
-    // PUBLIC: called by AnimatedCharacter AFTER Animator::Update() so the
-    // IK/pelvis-adjustment runs against this frame's bone positions (not
-    // the 1-frame-stale poses that caused jittery legs / stretched knees
-    // during motion-matching pose switches).
-    void ApplyFootIK(float dt);
+    // NOTE: foot IK is NOT solved here any more. Animator::UpdateFootIK is the
+    // single leg-IK owner (plant detection, lock state, pelvis drop, two-bone
+    // solve); the matcher only selects poses and clip time.
 
 private:
     // Core systems (using unique_ptr for proper ownership)
     std::unique_ptr<MotionDatabase> database;
     const MotionDatabase* currentDatabaseRef{nullptr};  // Reference for database switching
     TrajectoryPredictor trajectoryPredictor;
-    FootPlantingSystem footPlanting;
     MotionKDTree searchTree;  // KD-Tree for fast search
 
     // Animator reference (order matters for initialization list)

@@ -277,15 +277,30 @@ MotionKDTree::BinBounds MotionKDTree::ComputeBounds(const std::vector<int>& indi
         return bounds;
     }
     
+    if (indices[0] < 0 || indices[0] >= static_cast<int>(poseData.size())) {
+        for (int i = 0; i < NUM_FEATURES; i++) {
+            bounds.minBounds[i] = 0.0f;
+            bounds.maxBounds[i] = 0.0f;
+        }
+        return bounds;
+    }
     auto firstVec = GetFeatureVector(poseData[indices[0]]);
     for (int i = 0; i < NUM_FEATURES; i++) {
-        bounds.minBounds[i] = firstVec[i];
-        bounds.maxBounds[i] = firstVec[i];
+        bounds.minBounds[i] = std::isfinite(firstVec[i]) ? firstVec[i] : 0.0f;
+        bounds.maxBounds[i] = bounds.minBounds[i];
     }
     
-    // Expand bounds to include all primitives
+    // Expand bounds to include all primitives. Invalid indices and non-finite
+    // values are skipped: they would otherwise poison the bounds (NaN makes
+    // the bin conversion below undefined) and have no place in the tree.
     for (size_t i = 1; i < indices.size(); i++) {
-        auto vec = GetFeatureVector(poseData[indices[i]]);
+        const int idx = indices[i];
+        if (idx < 0 || idx >= static_cast<int>(poseData.size())) continue;
+        auto vec = GetFeatureVector(poseData[idx]);
+        bool finite = true;
+        for (int j = 0; j < NUM_FEATURES; j++)
+            if (!std::isfinite(vec[j])) { finite = false; break; }
+        if (!finite) continue;
         for (int j = 0; j < NUM_FEATURES; j++) {
             bounds.minBounds[j] = std::min(bounds.minBounds[j], vec[j]);
             bounds.maxBounds[j] = std::max(bounds.maxBounds[j], vec[j]);
@@ -341,10 +356,22 @@ MotionKDTree::SAHSplit MotionKDTree::FindBestSplit(const std::vector<int>& indic
         std::vector<int> leftCounts(numBins + 1, 0);
         std::vector<int> rightCounts(numBins + 1, 0);
         
-        // Populate bin counts
+        // Populate bin counts. A stale/out-of-range pose index or a NaN
+        // feature made the int bin conversion undefined (the documented
+        // ~60 s SIGSEGV); skip such entries instead.
         for (int idx : indices) {
-            float value = GetFeatureVector(poseData[idx])[axis];
-            int bin = std::min(numBins - 1, static_cast<int>((value - axisMin) / binWidth));
+            if (idx < 0 || idx >= static_cast<int>(poseData.size())) continue;
+            const float value = GetFeatureVector(poseData[idx])[axis];
+            if (!std::isfinite(value)) continue;
+            // Clamp in float space first: a pose excluded from the bounds by
+            // ComputeBounds (non-finite on another axis) can have a finite but
+            // huge value here. Casting that straight to int is undefined
+            // behaviour (the proven ~60s crash class); clamp to the edge bin.
+            const float scaled = (value - axisMin) / binWidth;
+            int bin = 0;
+            if (scaled >= static_cast<float>(numBins - 1)) bin = numBins - 1;
+            else if (scaled > 0.0f) bin = static_cast<int>(scaled);
+            // else: scaled <= 0 -> bin 0
             
             // Add to right counts for all bins
             for (int b = 0; b <= numBins; b++) {
@@ -464,7 +491,9 @@ std::unique_ptr<KDTreeNode> MotionKDTree::BuildWithSAHRecursive(
     rightIndices.reserve(indices.size());
     
     for (int idx : indices) {
+        if (idx < 0 || idx >= static_cast<int>(poseData.size())) continue;
         float value = GetFeatureVector(poseData[idx])[split.bestAxis];
+        if (!std::isfinite(value)) value = node->splitValue;  // deterministic side
         if (value < node->splitValue) {
             leftIndices.push_back(idx);
         } else {
@@ -563,7 +592,7 @@ std::vector<KDTSearchResult> MotionKDTree::FindKNearest(
     int k) const {
     
     std::vector<KDTSearchResult> results;
-    if (!root) return results;
+    if (!root || k <= 0) return results;
     
     auto queryVec = GetFeatureVector(query);
     float maxDistInResults = std::numeric_limits<float>::max();

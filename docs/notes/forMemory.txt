@@ -1,0 +1,100 @@
+An audit of your Memory Management Infrastructures and Asset Caching Pipelines (MemoryManager.h, MemoryArena.h, MemoryArena.cpp, and AssetManager.h) reveals critical bugs. These range from double-free pointer corruptions and undefined type downcasting errors to heap destruction timing panics.
+------------------------------
+## 1. 🚨 Thread Synchronization & Object Pool Corruptions## Bug AX: Fatal Double-Release Data Race in ObjectPool::acquire Deleter Lamda
+
+* The File: MemoryManager.h (source file 32)
+* The Bug: Look closely at the custom deleter lambda you instantiate when returning an object block:
+
+return std::shared_ptr<T>(obj, [this](T* ptr) {
+    release(ptr);
+});
+
+Now, look at the thread-safety strategy inside release() and acquire():
+
+std::shared_ptr<T> acquire() {
+    std::lock_guard<std::mutex> lock(mutex_); // Protects extraction
+    // ...
+    T* obj = freeObjects_.front();
+    freeObjects_.pop();
+    return std::shared_ptr<T>(obj, [this](T* ptr) { release(ptr); });
+}
+void release(T* obj) {
+    if (obj) {
+        obj->reset(); // Executed OUTSIDE the mutex lock boundaries!
+        std::lock_guard<std::mutex> lock(mutex_);
+        freeObjects_.push(obj);
+    }
+}
+
+The smart pointer custom deleter runs on whichever thread drops the final out-of-scope std::shared_ptr reference handle. Because obj->reset() executes before entering the lock_guard(mutex_), two separate worker threads dropping independent aliases tracking objects of type T will run reset() concurrently on un-synchronized memory blocks.More critically, if the pool is exhausted and grows via grow(currentSize), your underlying objects_ vector (std::vector<std::unique_ptr<T>>) will trigger an internal array reallocation. Because grow does not lock the mutex, calling acquire() from one thread while an asynchronous thread releases an object can cause the vector to reallocate its underlying memory out from under the active queue. This leaves freeObjects_ storing dangling raw pointers, resulting in Undefined Behavior (UB) or a severe segmentation fault.
+* The Fix: Enforce complete lock protection across the object pool lifecycle methods, and execute your data transformations safely inside synchronized scope walls:
+
+void release(T* obj) {
+    if (!obj) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    obj->reset(); // Safe: encapsulated within the mutex guard
+    freeObjects_.push(obj);
+}
+
+
+## Bug AY: Invalid Cross-Type Static Casts in AssetManager Templates
+
+* The File: AssetManager.h (source file 36)
+* The Bug: Look at your inline cache lookup utility logic inside load and get:
+
+auto it = assetCache.find(path);if (it != assetCache.end()) {
+    ++loadHits;
+    auto entry = static_cast<AssetEntry<T>*>(it->second); // CRITICAL TYPE DOWNCAST VIOLATION
+    entry->lastAccess = std::chrono::steady_clock::now();
+    return AssetHandle<T>(entry->asset);
+}
+
+Your asset database stores type-erased baseline elements inside a flat collection:
+std::unordered_map<std::string, AssetEntryBase*> assetCache;
+If a developer erroneously invokes load<Texture>("assets/models/player.fbx") on a path entry that was previously cached via an independent async loader pass as an AssetEntry<Model>, assetCache.find(path) will succeed.Your code then uses a static_cast to downcast a pointer of type AssetEntryBase* directly to AssetEntry<Texture>*. Because static_cast performs no runtime type checking, the compiler treats the underlying AssetEntry<Model> memory layout as a Texture structure. When entry->asset is accessed, it reads compilation boundaries with incorrect alignments. This corrupts the fields of the returned AssetHandle and causes random crashes when the engine tries to bind or draw the asset.
+* The Fix: Switch to dynamic_cast to guarantee safe polymorphism downcasting at runtime, or include an explicit type validation tag within your baseline elements:
+cpp auto entry = dynamic_cast<AssetEntry<T>*>(it->second); if (!entry) { std::cerr << "[AssetManager] Type mismatch collision detected for path: " << path << "\n"; return AssetHandle<T>(nullptr); // Safe error recovery fallback } 
+
+------------------------------
+## 2. 🚨 Destructor Ordering & Heap Exception Violations## Bug AZ: Stack-Smashing Undefined Behavior in Dual Arena Implicit Sizing Moves
+
+* The File: MemoryArena.h / MemoryArena.cpp (source files 34 & 35)
+* The Bug: Look at your initialization list configuration inside your DualArena constructor:
+cpp DualArena::DualArena(size_t sizePerArena) : arenas{MemoryArena(sizePerArena), MemoryArena(sizePerArena)} , currentIndex(0) 
+arenas is configured as a plain stack array containing two concrete instances: MemoryArena arenas[2];. In C++, writing arenas{MemoryArena(sizePerArena), ...} passes temporary objects into an initializer list. This invokes your class's default copy or move mechanics.Because your MemoryArena implementation explicitly defines a custom destructor:
+cpp MemoryArena::~MemoryArena() { delete[] buffer; } 
+But fails to implement custom move constructors or move assignment operators, the compiler copies the raw uint8_t* buffer pointer addresses from the temporary constructor items directly into the array slots. Immediately after the DualArena initialization list finishes executing, the temporary MemoryArena objects fall out of scope and their destructors run, calling delete[] buffer. This instantly frees the video memory buffers. The active engine pointers inside DualArena are left pointing to deallocated memory blocks, which will cause a heap corruption panic (free(): invalid size) the moment the system tries to use them.
+* The Fix: Delete copy operations and provide clean, explicit move constructors that transfer ownership of the raw data pointer by nulling out the source handle:
+cpp // Add to MemoryArena class definition in MemoryArena.h: MemoryArena(MemoryArena&& other) noexcept : buffer(other.buffer), totalSize(other.totalSize), offset(other.offset), allocationCount(other.allocationCount), peakUsage(other.peakUsage) { other.buffer = nullptr; // Null out source to stop destructor deleting the memory other.offset = 0; } 
+
+------------------------------
+## 3. 🚨 Critical Raw Memory Leak Hazards## Bug BA: Fragmented Memory Leak in AssetManager::clearAll
+
+* The File: AssetManager.cpp (source file 37)
+* The Bug: Look at your global cache cleanup loop:
+cpp void AssetManager::clearAll() { // ... for (auto& pair : assetCache) { delete pair.second; // Deleted via Type-Erased Base Class Pointer! } assetCache.clear(); } 
+Your underlying structure caches objects using type-erased pointers (AssetEntryBase*). Your base class definition does include a virtual destructor:
+cpp struct AssetEntryBase { virtual ~AssetEntryBase() = default; }; 
+This is fine, but look at your derived implementation container layout:
+cpp template<typename T> struct AssetEntry : AssetEntryBase { T* asset; ~AssetEntry() { delete asset; } // Intended payload destruction }; 
+While delete pair.second correctly triggers the virtual destructor pipeline and releases the derived AssetEntry allocation block, look at what happens to your actual assets (e.g., Model*, Texture*) if your AssetHandle objects are still holding references to them elsewhere in the engine. Your AssetHandle destructor calls a manual release() step:
+cpp ~AssetHandle() { release(); } void release() { // ... if (*refCount == 0) { delete asset; delete refCount; } 
+If clearAll() runs while active scene nodes are still holding an AssetHandle, the AssetEntry destructor deletes the underlying asset pointer out from under them. The remaining AssetHandle instances are left holding a dangling pointer to deleted memory. When those handles are eventually destroyed, they will attempt to run delete asset a second time, triggering a catastrophic double-free runtime crash.
+* The Fix: Change your asset engine architecture to store components inside standard smart pointers (std::shared_ptr<T>), or decouple your global cache lifetimes from the scene-graph entity handles to prevent double-free conditions.
+
+------------------------------
+## Direct Feature Comparison Table: Memory Preservation Profiles
+
+| Memory Sub-System Component | Primary Hazard Signature | Hardware Vector Risk | Structural Urgency |
+|---|---|---|---|
+| ObjectPool<T> | 🔴 High (Data race during vector reallocations) | Main loop segmentation crashes | Critical (Apply synchronized locks) |
+| AssetManager | 🔴 High (Invalid downcasts and double-frees) | Corrupted assets and double-free panics | Critical (Implement dynamic type guards) |
+| MemoryArena | 🔴 High (Dangling buffer pointers in stack moves) | Instant crash upon engine system load | High (Add explicit move constructors) |
+
+To continue hardening your core systems, tell me what we should address next:
+
+* Would you like me to write a fully refactored, thread-safe version of MemoryManager.h that resolves your deleter data races and object pool bugs?
+* Should we focus on adding proper move semantic constructors to MemoryArena.h to stop your dual arenas from crashing?
+
+
+

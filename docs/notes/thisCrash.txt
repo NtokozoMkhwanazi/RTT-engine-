@@ -1,0 +1,517 @@
+[GeospatialConverter] Origin set: 0°, 0°, 0m
+[EditorMain] graphics_api.cfg -> opengl
+[RHI-GL] OpenGL 4.6 (Core Profile) Mesa 25.2.8-0ubuntu0.24.04.5 (vendor: AMD)
+[EditorMain] Graphics backend: opengl
+[EditorTheme] UI font: JetBrainsMono/JetBrainsMonoNerdFontMono-Regular.ttf (15px) + bold
+[PhosphorImGui] Loaded Phosphor font at size 14.0
+[FaImGui] Loaded FontAwesome6 icons from external/imgui/misc/fonts/FontAwesome6.ttf (15px)
+[EditorApplication] Initializing...
+[Config] Play character: model= clipsDir=
+[Config] Loaded 18 world object(s) from engine_config.json
+[Config] Loaded terrain_splat_pbr (splatShader=1, texScale=8)
+[Config] Loaded engine_config.json (1 NPCs).
+[Config] Loaded atmosphere_pipeline (blend=0, turbidity=2)
+[RenderPipeline] Initializing...
+[LightingEnvironment] sun_dir = (0.431934, 0.863868, 0.259161) | fog=off | shadows=on
+[Renderer] Persistent mapped ring buffer initialized (64MB)
+[Renderer] Multi-Draw Indirect initialized (persistent mapped buffer, 4096 commands)
+[Renderer] Initialized with UBO and batch sorting
+[GPUProfiler] Advanced mode initialized (64 timestamp bits, hierarchical profiling enabled)
+[RenderPipeline] Default shader loaded
+[RenderPipeline] Model shader loaded
+[RenderPipeline] PBR shader loaded
+[RenderPipeline] Shadow shader loaded
+[RenderPipeline] SSAO shaders loaded
+[RenderPipeline] Instanced primitive shader ready
+[RenderPipeline] Post-processing shaders loaded
+[RenderPipeline] Luminance shader loaded (auto-exposure)
+[Skybox] Loaded face +X: 512x512 channels=4
+[Skybox] Loaded face -X: 512x512 channels=4
+[Skybox] Loaded face +Y: 512x512 channels=4
+[Skybox] Loaded face -Y: 512x512 channels=4
+[Skybox] Loaded face +Z: 512x512 channels=4
+[Skybox] Loaded face -Z: 512x512 channels=4
+[Skybox] Loaded face +X: 512x512 channels=4
+[Skybox] Loaded face -X: 512x512 channels=4
+[Skybox] Loaded face +Y: 512x512 channels=4
+[Skybox] Loaded face -Y: 512x512 channels=4
+[Skybox] Loaded face +Z: 512x512 channels=4
+[Skybox] Loaded face -Z: 512x512 channels=4
+[RenderPipeline] Skybox initialized
+[RenderPipeline] Procedural sky shader initialized
+[RenderPipeline] Initializing SSR...
+[RenderPipeline] SSR initialized
+[RenderPipeline] SSR block done
+[RenderPipeline] Deferred renderer ready
+[RenderPipeline] Framebuffer created (1280x720)
+[RenderPipeline] Initialized successfully
+  PBR:       YES
+  CSM:       YES (3 cascades)
+  SSAO:      YES
+  Deferred:  YES (opt-in)
+  Bloom:     YES
+  SSR:       YES
+  Auto-exp:  YES (adaptive)
+  Lights:    1
+[InputManager] Initialized
+[WorldManager] Initializing world systems...
+[Terrain] Initializing (async chunk loading)...
+  Chunk size: 500m
+  Chunk resolution: 128x128
+  View distance: 8 chunks
+  LOD distance: 500m
+[Terrain] Loading authored heightmap: assets/dry_river_pebbles_4k/textures/dry_river_pebbles_disp_4k.png
+[Terrain] Heightmap loaded: assets/dry_river_pebbles_4k/textures/dry_river_pebbles_disp_4k.png 4096x4096 (range 0..1, scale 1m)
+[Terrain] Heightmap texture uploaded (4096x4096 R32F, dense storage)
+[Terrain] Desert albedo loaded: assets/dry_river_pebbles_4k/textures/dry_river_pebbles_diff_4k.jpg (4096x4096)
+[Terrain] PBR EXR loaded: assets/dry_river_pebbles_4k/textures/dry_river_pebbles_nor_gl_4k.exr (4096x4096)
+[Terrain] ARM split: assets/dry_river_pebbles_4k/textures/dry_river_pebbles_arm_4k.jpg rough=26 ao=27 (4096x4096)
+[Terrain] SRGB texture loaded: assets/dry_river_pebbles_4k/textures/dry_river_pebbles_diff_4k.jpg (4096x4096)
+[Terrain] PBR EXR loaded: assets/dry_river_pebbles_4k/textures/dry_river_pebbles_rough_4k.exr (4096x4096)
+[Terrain] R texture loaded: assets/dry_river_pebbles_4k/textures/dry_river_pebbles_ao_4k.jpg (4096x4096)
+[Terrain] RVT material atlas ready (4096x4096, 1024 pages)
+[Terrain] Async loading thread started
+[Terrain] Initialized successfully!
+[WorldManager] Terrain initialized from heightmap: assets/dry_river_pebbles_4k/textures/dry_river_pebbles_disp_4k.png
+[WorldObjectManager] Dynamic Asset Initialization Sequence...
+[WorldObjectManager] Ready for dynamic config (loadConfigFromFile / loadDynamicObject)
+[WorldObjectManager] Models loaded: 0 types (0 enum-mirrored)
+[extractBoneWeights] Processing 0 bones, 3172 vertices
+[extractBoneWeights] Vertex distribution for key bones:
+[DefaultTexture] Created grey fallback texture
+[DefaultTexture] Created flat-normal fallback texture
+[DefaultTexture] Created black fallback texture
+[DefaultTexture] Created white fallback texture
+[WorldObjectManager] Loaded dynamic object: [PROP_NEW_ASSET] (assets/World_objects/Rock0.fbx, ID 0)
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[ERROR] [WorldObjects] Asset not found for 'TREE_PINE': assets/fir_tree_01_lt.gltf. Place it in the assets folder.
+[WorldManager] Automatic biome generator bypassed. Waiting for brush painter inputs.
+[WorldManager] Mesh instance pools initialized empty for editor manipulation.
+[WorldManager] Vegetation transfer: 64 trees, 32 rocks -> static colliders.
+[WorldManager] Initialization complete.
+[Config] Play character boot: model=assets/bot.fbx clipsDir=
+[MotionDatabase] Constructor called - this=0x5589fd7b7960
+[MotionDatabase] Destructor called - this=0x5589fd7b7960 poses=0
+[MotionDatabase] Destructor complete
+[extractBoneWeights] Processing 82 bones, 15882 vertices
+  Bone 55 (righthandpinky1): assigned 68 vertices
+  Bone 56 (righthandpinky2): assigned 76 vertices
+  Bone 57 (righthandpinky3): assigned 82 vertices
+  Bone 58 (righthandpinky4): assigned 0 vertices
+  Bone 59 (rsleeve): assigned 348 vertices
+  Bone 60 (hood): assigned 702 vertices
+  Bone 61 (hood1): assigned 320 vertices
+  Bone 62 (rhoodiestring): assigned 76 vertices
+[extractBoneWeights] Vertex distribution for key bones:
+  Bone 0: 2131 vertices
+  Bone 55: 68 vertices
+  Bone 56: 76 vertices
+  Bone 60: 702 vertices
+  Bone 61: 320 vertices
+  Bone 62: 76 vertices
+[extractBoneWeights] Processing 8 bones, 136 vertices
+  Bone 62 (rhoodiestring): assigned 0 vertices
+[extractBoneWeights] Vertex distribution for key bones:
+[extractBoneWeights] Processing 5 bones, 304 vertices
+[extractBoneWeights] Vertex distribution for key bones:
+[extractBoneWeights] Processing 5 bones, 206 vertices
+[extractBoneWeights] Vertex distribution for key bones:
+[EditorApplication] Initialized successfully
+=== RTT Engine Editor ===
+[Mesh] Cube: 36 verts, 36 indices
+[Mesh] Sphere: 825 verts, 4608 indices
+[Mesh] Plane: 4 verts, 6 indices
+[Mesh] Cylinder: 102 verts, 288 indices
+[Mesh] Cone: 52 verts, 144 indices
+[Mesh] Torus: 825 verts, 4608 indices
+[OK] Procedural checkerboard texture created (256x256)
+[MeshRegistry] Registered 6 mesh types
+[Renderer] Persistent mapped ring buffer initialized (64MB)
+[Renderer] Multi-Draw Indirect initialized (persistent mapped buffer, 4096 commands)
+[Renderer] Initialized with UBO and batch sorting
+[GeospatialConverter] Origin set: -33.8568°, 151.215°, 50m
+[GeoIngestionSystem] Initialized at origin: -33.8568°, 151.215°, 50m
+[InfluxDBClient] Connected to http://localhost:8086/geospatial
+[TimeSeriesDB] Initialized with InfluxDB: http://localhost:8086/geospatial
+[GeoStorageSystem] Started storage thread
+[GeoStorageSystem] Initialized
+[TFLitePredictor] ML weights loaded from geospatial/trajectory_predict_weights.bin (3 layers, scratchpad=100 floats)
+[PredictiveModel] ML model loaded, will use TFLite for prediction
+[GeoPredictionSystem] Started prediction thread
+[GeoPredictionSystem] Initialized
+[GeospatialVisualizer] Initialized
+[GeoVisualizationSystem] Initialized
+[GeoIngestionSystem] Started ingestion thread
+[GeospatialSystem] Orchestrator initialized at origin: -33.8568°, 151.215°, 50m
+[GeospatialConverter] Origin set: -33.8568°, 151.215°, 0m
+[GeoTerrainSystem] Initialized at -33.8568°, 151.215°
+[GeoTerrainSystem] Terrain size: 2000m, Resolution: 256
+[GeoTerrainSystem] Started terrain generation thread
+Editor initialized
+[Terrain] update: first-fill chunk generation around (0,0) viewDist=8
+[Terrain]   chunk (0,-8) created, heights=16641
+[Terrain]   chunk (-3,-7) created, heights=16641
+[Terrain]   chunk (-2,-7) created, heights=16641
+[Terrain]   chunk (-1,-7) created, heights=16641
+[Terrain]   chunk (0,-7) created, heights=16641
+[Terrain]   chunk (1,-7) created, heights=16641
+[Terrain]   chunk (2,-7) created, heights=16641
+[Terrain]   chunk (3,-7) created, heights=16641
+[Terrain]   chunk (-5,-6) created, heights=16641
+[Terrain]   chunk (-4,-6) created, heights=16641
+[Terrain]   chunk (-3,-6) created, heights=16641
+[Terrain]   chunk (-2,-6) created, heights=16641
+[Terrain]   chunk (-1,-6) created, heights=16641
+[Terrain]   chunk (0,-6) created, heights=16641
+[Terrain]   chunk (1,-6) created, heights=16641
+[Terrain]   chunk (2,-6) created, heights=16641
+[Terrain]   chunk (3,-6) created, heights=16641
+[Terrain]   chunk (4,-6) created, heights=16641
+[Terrain]   chunk (5,-6) created, heights=16641
+[Terrain]   chunk (-6,-5) created, heights=16641
+[Terrain]   chunk (-5,-5) created, heights=16641
+[Terrain]   chunk (-4,-5) created, heights=16641
+[Terrain]   chunk (-3,-5) created, heights=16641
+[Terrain]   chunk (-2,-5) created, heights=16641
+[Terrain]   chunk (-1,-5) created, heights=16641
+[Terrain]   chunk (0,-5) created, heights=16641
+[Terrain]   chunk (1,-5) created, heights=16641
+[Terrain]   chunk (2,-5) created, heights=16641
+[Terrain]   chunk (3,-5) created, heights=16641
+[Terrain]   chunk (4,-5) created, heights=16641
+[Terrain]   chunk (5,-5) created, heights=16641
+[Terrain]   chunk (6,-5) created, heights=16641
+[Terrain]   chunk (-6,-4) created, heights=16641
+[Terrain]   chunk (-5,-4) created, heights=16641
+[Terrain]   chunk (-4,-4) created, heights=16641
+[Terrain]   chunk (-3,-4) created, heights=16641
+[Terrain]   chunk (-2,-4) created, heights=16641
+[Terrain]   chunk (-1,-4) created, heights=16641
+[Terrain]   chunk (0,-4) created, heights=16641
+[Terrain]   chunk (1,-4) created, heights=16641
+[Terrain]   chunk (2,-4) created, heights=16641
+[Terrain]   chunk (3,-4) created, heights=16641
+[Terrain]   chunk (4,-4) created, heights=16641
+[Terrain]   chunk (5,-4) created, heights=16641
+[Terrain]   chunk (6,-4) created, heights=16641
+[Terrain]   chunk (-7,-3) created, heights=16641
+[Terrain]   chunk (-6,-3) created, heights=16641
+[Terrain]   chunk (-5,-3) created, heights=16641
+[Terrain]   chunk (-4,-3) created, heights=16641
+[Terrain]   chunk (-3,-3) created, heights=16641
+[Terrain]   chunk (-2,-3) created, heights=16641
+[Terrain]   chunk (-1,-3) created, heights=16641
+[Terrain]   chunk (0,-3) created, heights=16641
+[Terrain]   chunk (1,-3) created, heights=16641
+[Terrain]   chunk (2,-3) created, heights=16641
+[Terrain]   chunk (3,-3) created, heights=16641
+[Terrain]   chunk (4,-3) created, heights=16641
+[Terrain]   chunk (5,-3) created, heights=16641
+[Terrain]   chunk (6,-3) created, heights=16641
+[Terrain]   chunk (7,-3) created, heights=16641
+[Terrain]   chunk (-7,-2) created, heights=16641
+[Terrain]   chunk (-6,-2) created, heights=16641
+[Terrain]   chunk (-5,-2) created, heights=16641
+[Terrain]   chunk (-4,-2) created, heights=16641
+[Terrain]   chunk (-3,-2) created, heights=16641
+[Terrain]   chunk (-2,-2) created, heights=16641
+[Terrain]   chunk (-1,-2) created, heights=16641
+[Terrain]   chunk (0,-2) created, heights=16641
+[Terrain]   chunk (1,-2) created, heights=16641
+[Terrain]   chunk (2,-2) created, heights=16641
+[Terrain]   chunk (3,-2) created, heights=16641
+[Terrain]   chunk (4,-2) created, heights=16641
+[Terrain]   chunk (5,-2) created, heights=16641
+[Terrain]   chunk (6,-2) created, heights=16641
+[Terrain]   chunk (7,-2) created, heights=16641
+[Terrain]   chunk (-7,-1) created, heights=16641
+[Terrain]   chunk (-6,-1) created, heights=16641
+[Terrain]   chunk (-5,-1) created, heights=16641
+[Terrain]   chunk (-4,-1) created, heights=16641
+[Terrain]   chunk (-3,-1) created, heights=16641
+[Terrain]   chunk (-2,-1) created, heights=16641
+[Terrain]   chunk (-1,-1) created, heights=16641
+[Terrain]   chunk (0,-1) created, heights=16641
+[Terrain]   chunk (1,-1) created, heights=16641
+[Terrain]   chunk (2,-1) created, heights=16641
+[Terrain]   chunk (3,-1) created, heights=16641
+[Terrain]   chunk (4,-1) created, heights=16641
+[Terrain]   chunk (5,-1) created, heights=16641
+[Terrain]   chunk (6,-1) created, heights=16641
+[Terrain]   chunk (7,-1) created, heights=16641
+[Terrain]   chunk (-8,0) created, heights=16641
+[Terrain]   chunk (-7,0) created, heights=16641
+[Terrain]   chunk (-6,0) created, heights=16641
+[Terrain]   chunk (-5,0) created, heights=16641
+[Terrain]   chunk (-4,0) created, heights=16641
+[Terrain]   chunk (-3,0) created, heights=16641
+[Terrain]   chunk (-2,0) created, heights=16641
+[Terrain]   chunk (-1,0) created, heights=16641
+[Terrain]   chunk (0,0) created, heights=16641
+[Terrain]   chunk (1,0) created, heights=16641
+[Terrain]   chunk (2,0) created, heights=16641
+[Terrain]   chunk (3,0) created, heights=16641
+[Terrain]   chunk (4,0) created, heights=16641
+[Terrain]   chunk (5,0) created, heights=16641
+[Terrain]   chunk (6,0) created, heights=16641
+[Terrain]   chunk (7,0) created, heights=16641
+[Terrain]   chunk (8,0) created, heights=16641
+[Terrain]   chunk (-7,1) created, heights=16641
+[Terrain]   chunk (-6,1) created, heights=16641
+[Terrain]   chunk (-5,1) created, heights=16641
+[Terrain]   chunk (-4,1) created, heights=16641
+[Terrain]   chunk (-3,1) created, heights=16641
+[Terrain]   chunk (-2,1) created, heights=16641
+[Terrain]   chunk (-1,1) created, heights=16641
+[Terrain]   chunk (0,1) created, heights=16641
+[Terrain]   chunk (1,1) created, heights=16641
+[Terrain]   chunk (2,1) created, heights=16641
+[Terrain]   chunk (3,1) created, heights=16641
+[Terrain]   chunk (4,1) created, heights=16641
+[Terrain]   chunk (5,1) created, heights=16641
+[Terrain]   chunk (6,1) created, heights=16641
+[Terrain]   chunk (7,1) created, heights=16641
+[Terrain]   chunk (-7,2) created, heights=16641
+[Terrain]   chunk (-6,2) created, heights=16641
+[Terrain]   chunk (-5,2) created, heights=16641
+[Terrain]   chunk (-4,2) created, heights=16641
+[Terrain]   chunk (-3,2) created, heights=16641
+[Terrain]   chunk (-2,2) created, heights=16641
+[Terrain]   chunk (-1,2) created, heights=16641
+[Terrain]   chunk (0,2) created, heights=16641
+[Terrain]   chunk (1,2) created, heights=16641
+[Terrain]   chunk (2,2) created, heights=16641
+[Terrain]   chunk (3,2) created, heights=16641
+[Terrain]   chunk (4,2) created, heights=16641
+[Terrain]   chunk (5,2) created, heights=16641
+[Terrain]   chunk (6,2) created, heights=16641
+[Terrain]   chunk (7,2) created, heights=16641
+[Terrain]   chunk (-7,3) created, heights=16641
+[Terrain]   chunk (-6,3) created, heights=16641
+[Terrain]   chunk (-5,3) created, heights=16641
+[Terrain]   chunk (-4,3) created, heights=16641
+[Terrain]   chunk (-3,3) created, heights=16641
+[Terrain]   chunk (-2,3) created, heights=16641
+[Terrain]   chunk (-1,3) created, heights=16641
+[Terrain]   chunk (0,3) created, heights=16641
+[Terrain]   chunk (1,3) created, heights=16641
+[Terrain]   chunk (2,3) created, heights=16641
+[Terrain]   chunk (3,3) created, heights=16641
+[Terrain]   chunk (4,3) created, heights=16641
+[Terrain]   chunk (5,3) created, heights=16641
+[Terrain]   chunk (6,3) created, heights=16641
+[Terrain]   chunk (7,3) created, heights=16641
+[Terrain]   chunk (-6,4) created, heights=16641
+[Terrain]   chunk (-5,4) created, heights=16641
+[Terrain]   chunk (-4,4) created, heights=16641
+[Terrain]   chunk (-3,4) created, heights=16641
+[Terrain]   chunk (-2,4) created, heights=16641
+[Terrain]   chunk (-1,4) created, heights=16641
+[Terrain]   chunk (0,4) created, heights=16641
+[Terrain]   chunk (1,4) created, heights=16641
+[Terrain]   chunk (2,4) created, heights=16641
+[Terrain]   chunk (3,4) created, heights=16641
+[Terrain]   chunk (4,4) created, heights=16641
+[Terrain]   chunk (5,4) created, heights=16641
+[Terrain]   chunk (6,4) created, heights=16641
+[Terrain]   chunk (-6,5) created, heights=16641
+[Terrain]   chunk (-5,5) created, heights=16641
+[Terrain]   chunk (-4,5) created, heights=16641
+[Terrain]   chunk (-3,5) created, heights=16641
+[Terrain]   chunk (-2,5) created, heights=16641
+[Terrain]   chunk (-1,5) created, heights=16641
+[Terrain]   chunk (0,5) created, heights=16641
+[Terrain]   chunk (1,5) created, heights=16641
+[Terrain]   chunk (2,5) created, heights=16641
+[Terrain]   chunk (3,5) created, heights=16641
+[Terrain]   chunk (4,5) created, heights=16641
+[Terrain]   chunk (5,5) created, heights=16641
+[Terrain]   chunk (6,5) created, heights=16641
+[Terrain]   chunk (-5,6) created, heights=16641
+[Terrain]   chunk (-4,6) created, heights=16641
+[Terrain]   chunk (-3,6) created, heights=16641
+[Terrain]   chunk (-2,6) created, heights=16641
+[Terrain]   chunk (-1,6) created, heights=16641
+[Terrain]   chunk (0,6) created, heights=16641
+[Terrain]   chunk (1,6) created, heights=16641
+[Terrain]   chunk (2,6) created, heights=16641
+[Terrain]   chunk (3,6) created, heights=16641
+[Terrain]   chunk (4,6) created, heights=16641
+[Terrain]   chunk (5,6) created, heights=16641
+[Terrain]   chunk (-3,7) created, heights=16641
+[Terrain]   chunk (-2,7) created, heights=16641
+[Terrain]   chunk (-1,7) created, heights=16641
+[Terrain]   chunk (0,7) created, heights=16641
+[Terrain]   chunk (1,7) created, heights=16641
+[Terrain]   chunk (2,7) created, heights=16641
+[Terrain]   chunk (3,7) created, heights=16641
+[Terrain]   chunk (0,8) created, heights=16641
+[INFO] Frame: 44.0 FPS | 22.75 ms (min 21.00 / max 1409.85 / avg 32.77) | 153 frames since flush
+[INFO] [CPU] Frame.UI: avg 3.790 ms (min 2.492 / max 14.764 / last 3.510) x153
+[INFO] [CPU] Scene.PlayCharacter: avg 0.005 ms (min 0.002 / max 0.009 / last 0.005) x153
+[INFO] [CPU] Scene.ECS: avg 0.039 ms (min 0.020 / max 0.084 / last 0.038) x153
+[INFO] [CPU] Scene.Pipeline: avg 1.046 ms (min 0.591 / max 20.046 / last 0.776) x153
+[INFO] [CPU] Frame.Render: avg 23.902 ms (min 20.864 / max 73.125 / last 21.839) x153
+[INFO] [CPU] Update.WorldManager: avg 8.770 ms (min 0.020 / max 1335.430 / last 0.026) x153
+[INFO] [CPU] Scene.Terrain: avg 0.360 ms (min 0.176 / max 2.683 / last 0.300) x153
+[INFO] [CPU] Frame.Update: avg 8.794 ms (min 0.034 / max 1335.489 / last 0.044) x153
+[INFO] [CPU] Frame.Input: avg 0.047 ms (min 0.021 / max 1.208 / last 0.031) x153
+[INFO] Memory.VmPeak_KB: 2.49941e+06 KB peak
+[INFO] Memory.VmRSS_KB: 409632 KB resident
+[Terrain] renderSplat: 197 chunks total
+[INFO] Frame: 41.8 FPS | 23.93 ms (min 20.74 / max 32.12 / avg 23.37) | 214 frames since flush
+[INFO] [CPU] Frame.UI: avg 3.479 ms (min 2.227 / max 8.855 / last 2.947) x214
+[INFO] [CPU] Scene.PlayCharacter: avg 0.005 ms (min 0.003 / max 0.009 / last 0.005) x214
+[INFO] [CPU] Scene.ECS: avg 0.041 ms (min 0.021 / max 0.095 / last 0.024) x214
+[INFO] [CPU] Scene.Pipeline: avg 0.893 ms (min 0.636 / max 1.604 / last 0.747) x214
+[INFO] [CPU] Frame.Render: avg 23.231 ms (min 20.644 / max 31.948 / last 22.808) x214
+[INFO] [CPU] Update.WorldManager: avg 0.040 ms (min 0.018 / max 0.235 / last 0.174) x214
+[INFO] [CPU] Scene.Terrain: avg 0.357 ms (min 0.196 / max 0.648 / last 0.260) x214
+[INFO] [CPU] Frame.Update: avg 0.063 ms (min 0.031 / max 0.280 / last 0.195) x214
+[INFO] [CPU] Frame.Input: avg 0.049 ms (min 0.021 / max 0.437 / last 0.024) x214
+[INFO] Memory.VmPeak_KB: 2.49941e+06 KB peak
+[INFO] Memory.VmRSS_KB: 409844 KB resident
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[MotionDatabase] Constructor called - this=0x558a054a7c80
+[MotionDatabase::AddAnimation] Adding: Idle (5s, 42 bones)
+  Extracting 600 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 0] Idle speed=0.132048 vel=(0.0793648,-0.105536)
+  Added 600 pose samples (SoA cache-optimized)
+[MotionDatabase::AddAnimation] Adding: Walk (0.966667s, 52 bones)
+  Extracting 116 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 600] Walk speed=162.849 vel=(6.23016,162.729)
+  Added 116 pose samples (SoA cache-optimized)
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[MotionDatabase::AddAnimation] Adding: Jog (2.56667s, 52 bones)
+  Extracting 308 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 716] Jog speed=180.606 vel=(8.77644,180.393)
+  Added 308 pose samples (SoA cache-optimized)
+[MotionDatabase::AddAnimation] Adding: Run (0.533333s, 52 bones)
+  Extracting 64 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 1024] Run speed=531.389 vel=(8.02216,531.328)
+  Added 64 pose samples (SoA cache-optimized)
+[MotionDatabase::AddAnimation] Adding: Jump (2.6s, 52 bones)
+  Extracting 312 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 1088] Jump speed=16.9616 vel=(7.21016,-15.3528)
+  Added 312 pose samples (SoA cache-optimized)
+[MotionDatabase::AddAnimation] Adding: Fall (2.26667s, 51 bones)
+  Extracting 272 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 1400] Fall speed=4.24009 vel=(2.76843,-3.21157)
+  Added 272 pose samples (SoA cache-optimized)
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[MotionDatabase::AddAnimation] Adding: Catwalk (1.33333s, 52 bones)
+  Extracting 160 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 1672] Catwalk speed=10.1833 vel=(9.13189,4.50653)
+  Added 160 pose samples (SoA cache-optimized)
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[MotionDatabase::AddAnimation] Adding: LeftTurn (1.16667s, 52 bones)
+  Extracting 140 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 1832] LeftTurn speed=24.957 vel=(-17.28,18.007)
+  Added 140 pose samples (SoA cache-optimized)
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[MotionDatabase::AddAnimation] Adding: RightTurn (1.16667s, 52 bones)
+  Extracting 140 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 1972] RightTurn speed=39.7484 vel=(36.9339,-14.6909)
+  Added 140 pose samples (SoA cache-optimized)
+[ANIMATION DEBUG] rightupleg rotation key times (first 3): 0, 1, 2
+[MotionDatabase::AddAnimation] Adding: RunLookBack (0.966667s, 52 bones)
+  Extracting 116 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 2112] RunLookBack speed=162.849 vel=(6.23016,162.729)
+  Added 116 pose samples (SoA cache-optimized)
+[MotionMatcher] Initializing...
+[MotionDatabase] Constructor called - this=0x558a054b2410
+[FootPlantingSystem] Initialized: Left=78, Right=72
+[MotionMatcher] Initialized successfully!
+[MotionMatcher::LoadAnimation] ENTER: name='Idle' anim=0x558a05797910
+[MotionMatcher::LoadAnimation] Calling database->AddAnimation...
+[MotionDatabase::AddAnimation] Adding: Idle (5s, 42 bones)
+  Extracting 600 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 0] Idle speed=0.132048 vel=(0.0793648,-0.105536)
+  Added 600 pose samples (SoA cache-optimized)
+[MotionMatcher::LoadAnimation] COMPLETE
+[MotionMatcher::LoadAnimation] ENTER: name='Walk' anim=0x558a09e526c0
+[MotionMatcher::LoadAnimation] Calling database->AddAnimation...
+[MotionDatabase::AddAnimation] Adding: Walk (0.966667s, 52 bones)
+  Extracting 116 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 600] Walk speed=162.849 vel=(6.23016,162.729)
+  Added 116 pose samples (SoA cache-optimized)
+[MotionMatcher::LoadAnimation] COMPLETE
+[MotionMatcher::LoadAnimation] ENTER: name='Run' anim=0x558a099e78f0
+[MotionMatcher::LoadAnimation] Calling database->AddAnimation...
+[MotionDatabase::AddAnimation] Adding: Run (0.533333s, 52 bones)
+  Extracting 64 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 716] Run speed=531.389 vel=(8.02216,531.328)
+  Added 64 pose samples (SoA cache-optimized)
+[MotionMatcher::LoadAnimation] COMPLETE
+[MotionMatcher::LoadAnimation] ENTER: name='Jump' anim=0x558a0a26b0a0
+[MotionMatcher::LoadAnimation] Calling database->AddAnimation...
+[MotionDatabase::AddAnimation] Adding: Jump (2.6s, 52 bones)
+  Extracting 312 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 780] Jump speed=16.9616 vel=(7.21016,-15.3528)
+  Added 312 pose samples (SoA cache-optimized)
+[MotionMatcher::LoadAnimation] COMPLETE
+[MotionMatcher::LoadAnimation] ENTER: name='Fall' anim=0x558a0a1a4980
+[MotionMatcher::LoadAnimation] Calling database->AddAnimation...
+[MotionDatabase::AddAnimation] Adding: Fall (2.26667s, 51 bones)
+  Extracting 272 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 1092] Fall speed=4.24009 vel=(2.76843,-3.21157)
+  Added 272 pose samples (SoA cache-optimized)
+[MotionMatcher::LoadAnimation] COMPLETE
+[MotionMatcher::LoadAnimation] ENTER: name='Crouch' anim=0x558a0a193800
+[MotionMatcher::LoadAnimation] Calling database->AddAnimation...
+[MotionDatabase::AddAnimation] Adding: Crouch (4.06667s, 51 bones)
+  Extracting 488 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 1364] Crouch speed=0.624018 vel=(0.217588,0.584854)
+  Added 488 pose samples (SoA cache-optimized)
+[MotionMatcher::LoadAnimation] COMPLETE
+[MotionMatcher::LoadAnimation] ENTER: name='CrouchWalk' anim=0x5589fcae1310
+[MotionMatcher::LoadAnimation] Calling database->AddAnimation...
+[MotionDatabase::AddAnimation] Adding: CrouchWalk (0.9s, 52 bones)
+  Extracting 108 frames at 120fps (HIGH RES for gait cycle)
+  [Pose 1852] CrouchWalk speed=244.41 vel=(19.3667,243.642)
+  Added 108 pose samples (SoA cache-optimized)
+[MotionMatcher::LoadAnimation] COMPLETE
+[MotionMatcher] Building KD-Tree search index...
+[MotionKDTree] Building with SAH optimization (12 bins)...
+[MotionKDTree] Built: 147 nodes, 74 leaves, depth=40
+  KD-Tree: 147 nodes, 74 leaves, depth=40
+  Search speed: O(log n) instead of O(n)
+[MotionMatcher] Switching database (non-owning): Default -> External (blend=0s)
+[MotionMatcher] Building KD-Tree search index...
+[MotionKDTree] Building with SAH optimization (12 bins)...
+[MotionKDTree] Built: 129 nodes, 65 leaves, depth=40
+  KD-Tree: 129 nodes, 65 leaves, depth=40
+  Search speed: O(log n) instead of O(n)
+[extractBoneWeights] Processing 82 bones, 15882 vertices
+  Bone 55 (righthandpinky1): assigned 68 vertices
+  Bone 56 (righthandpinky2): assigned 76 vertices
+  Bone 57 (righthandpinky3): assigned 82 vertices
+  Bone 58 (righthandpinky4): assigned 0 vertices
+  Bone 59 (rsleeve): assigned 348 vertices
+  Bone 60 (hood): assigned 702 vertices
+  Bone 61 (hood1): assigned 320 vertices
+  Bone 62 (rhoodiestring): assigned 76 vertices
+[extractBoneWeights] Vertex distribution for key bones:
+  Bone 0: 2131 vertices
+  Bone 55: 68 ver

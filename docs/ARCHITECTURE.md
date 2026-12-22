@@ -40,7 +40,7 @@ which keeps subsystems testable in isolation.
 
 | Binary | Entry | What it does |
 |--------|-------|--------------|
-| `bin/engine` | `test.cpp` | **Full engine run**: banner → system inventory → Google Test self-check (731 tests) → engine boot → main loop → summary. Owns `main()`, links all test objects **except** `tests/test_main.cpp`. |
+| `bin/engine` | `test.cpp` | **Full engine run**: banner → system inventory → Google Test self-check (712 tests) → engine boot → main loop → summary. Owns `main()`, links all test objects **except** `tests/test_main.cpp`. |
 | `bin/editor_app` | `src/editor_main.cpp` | ImGui editor application: GLFW window + ImGui context + `EditorApplication::run()`. |
 | `bin/test_runner` | `tests/test_main.cpp` | Plain Google Test runner (`make test`). |
 | `bin/bot_viewport_test`, `bin/geoterrain_test` | standalone test mains | Focused demo/test apps. |
@@ -52,7 +52,7 @@ main()
  ├─ crash handlers (SIGSEGV/ABRT/FPE → demangled backtrace to crash.log)
  ├─ parse flags (--skip-tests, --headless, --frames N)
  ├─ print system inventory (module → test suite → description)
- ├─ PHASE 1: runTestPhase()  → InitGoogleTest + RUN_ALL_TESTS (731 tests)
+ ├─ PHASE 1: runTestPhase()  → InitGoogleTest + RUN_ALL_TESTS (712 tests)
  │            └─ failures?  → print + exit (refuse to boot)
  └─ PHASE 2: runEngine()
       ├─ glfwInit → window (hidden if --headless / no DISPLAY)
@@ -498,5 +498,5 @@ engine src + system src ─► OBJS  ──┬──► bin/test_runner
 | Integration | `IntegrationTest` (input→FSM→MM→pose sync), `PlayModeController` (loads FBX) | s–10s |
 | Headless GL | `ImGuiContext`, `ViewportFramebuffer`, `ViewportRenderingSafety` | need an X server (xvfb) |
 
-The engine self-check runs **all of these in process before boot** — the 731-test
+The engine self-check runs **all of these in process before boot** — the 712-test
 suite is the engine's own smoke test.

@@ -116,8 +116,8 @@ struct CameraConfig {
     // CameraInput.characterForward each frame, so if the character turns
     // around or walks toward the camera it orbits around to the character's
     // back instead of ending up in front of it.
-    bool orientToCharacterForward = false;
-    float orientSmoothRate = 6.0f;   // Yaw swing speed when auto-orienting
+    bool orientToCharacterForward = true;
+    float orientSmoothRate = 12.0f;   // Yaw swing speed when auto-orienting
 
     // Velocity-biased look-ahead (forCam.txt §4 "velocity-biased tracking"): the
     // pivot target is nudged forward along the character's velocity so the

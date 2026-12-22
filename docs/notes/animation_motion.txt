@@ -1,0 +1,389 @@
+================================================================================
+ENGINE ANIMATION & MOTION MATCHING ARCHITECTURE REVIEW
+File: animation_motion.txt
+Generated: August 2026
+================================================================================
+
+1. EXECUTIVE SUMMARY & ARCHITECTURAL VERDICT
+--------------------------------------------------------------------------------
+Your character animation pipeline is a highly sophisticated, production-ready 
+hybrid framework. By seamlessly combining Finite State Machines (FSM) for 
+discrete, rule-bound gameplay actions (jumps, falls, vaults) with Motion Matching 
+(MM) for multi-directional ground locomotion, your system implements modern AAA 
+industry standards (matching paradigms found in engines like Unreal Engine 5's 
+Motion Warping and Pose Search). 
+
+The architectural choices are excellent:
+- Inertialization Blending: Momentum-based exponential decay transitions 
+  drastically outperform traditional linear crossfades in snappiness and memory overhead.
+- BoneMatrixBuffer: Automated run-time switching between UBOs and SSBOs prevents 
+  CPU-GPU stalls by orphaning buffer storage correctly before mapping.
+- High-Resolution Gait Capture: Extracting data at 120fps ensures foot plant and 
+  lift phases are flawlessly aligned.
+- SoA (Struct-of-Arrays) Layout: contiguously grouping pose data prevents cache 
+  misses during brute-force database lookups.
+
+However, an exhaustive cross-file review reveals severe architectural contradictions, 
+cascading coordinate space errors, and structural performance traps. Left unaddressed, 
+these defects cause character meshes to stretch into geometric distortions when 
+blending layers, introduce subtle footskating, trap KD-tree construction in infinite 
+loops, and leak runtime memory during database switches.
+
+This document identifies these flaws and provides complete, copy-pasteable 
+solutions to correct them.
+
+================================================================================
+2. DETECTED CRITICAL BUGS & REFACTORING SOLUTIONS
+================================================================================
+
+CRITICAL BUG 1: The Multi-Layer Object-Space Blending Distortions
+--------------------------------------------------------------------------------
+Location: Animator.cpp / AnimationLayerSystem.cpp
+Symptom: Dynamic layers (e.g., upper-body attacks, look-at offsets, aim adjustments) 
+         cause severe vertex stretching, popping, or absolute mesh explosion when 
+         blended over an active multi-clip locomotion blend space.
+
+The Cause:
+Inside Animator::Update, multi-layer blending evaluates animations via local TRS 
+tracks, averages them, and collapses them through composeHierarchy directly into 
+finalBoneMatrices. These matrices are instantly multiplied by the skeleton's 
+globalInverseTransform and the joint's raw bind-space .offset matrix:
+   finalBoneMatrices[bIdx] = skeleton->globalInverseTransform * finalGlobal * skeleton->bones[bIdx].offset;
+
+Directly following this, AnimationLayerSystem::ApplyToAnimator attempts to read 
+and modify the pose:
+   const std::vector<glm::mat4>& basePose = animator->GetFinalBoneMatrices();
+
+Because GetFinalBoneMatrices() yields matrices transformed into mesh-object space 
+integrated with their offset modifiers, any downstream linear, additive, or 
+projection transformations inside AnimationLayerSystem operate on post-decomposed 
+mesh-space coordinates instead of unparented local-joint space TRS components. 
+
+The Fix:
+Decouple joint sampling from matrix composition. Modify Animator::Update to compile 
+all clip layers and auxiliary blending systems inside local space, evaluate the 
+entire stack into a flat local track, and run the hierarchy chain exactly once.
+
+[See Section 3 for the complete integrated code block]
+
+--------------------------------------------------------------------------------
+CRITICAL BUG 2: Trajectory Double-Rotation (The Turning Search Divergence)
+--------------------------------------------------------------------------------
+Location: TrajectoryPredictor.cpp / MotionMatcher.cpp
+Symptom: Whenever the character attempts a sharp turn, the motion matching system 
+         falsely ranks clips, resulting in visual stuttering or lagging responsiveness.
+
+The Cause:
+Inside TrajectoryPredictor::Predict, you rotate the stick movement vector by the 
+character's current yaw angle to create worldInputDir. This directional variable is 
+subsequently integrated over multiple steps to populate the query's future positions:
+   predictedVel = glm::mix(predictedVel, worldInputDir * curSpeed, 0.15f);
+   predictedPos += predictedVel * dt;
+
+This explicitly builds future trajectory points in absolute world space. However, 
+inside MotionMatcher::SearchAndBlend, you attempt to convert these coordinates 
+back into root-relative local space like this:
+   glm::vec3 rel = wp - characterPosition;
+   query.futureLocal[k - 1] = glm::vec2(-(rel.x * cosR - rel.z * sinR), -(rel.x * sinR + rel.z * cosR));
+
+Because Predict() already baked the character's forward heading directly into the 
+integrated trajectory offsets, re-applying cosR and sinR over world positions 
+applies a double-transformation. The query vector diverges entirely from the 
+unrotated local database tracking attributes, generating noise errors inside the 
+KD-Tree dimension selectors.
+
+The Fix:
+Bypass world-to-local re-rotation when compiling the lookup payload. Extract raw, 
+unrotated relative trajectory paths inside MotionMatcher::SearchAndBlend:
+
+```cpp
+// Replace your trajectory query compilation block in MotionMatcher::SearchAndBlend with:
+query.futureCount = kTrajectorySteps;
+for (int k = 1; k <= kTrajectorySteps; ++k) {
+    glm::vec3 wp = debug.predictedTrajectory.getPositionAt(k * kTrajectoryStepTime);
+    glm::vec3 rel = wp - characterPosition;
+    
+    // Bypassing double-rotation since Predict() baked model space velocity fields.
+    query.futureLocal[k - 1] = glm::vec2(-rel.x, -rel.z);
+}
+```
+
+--------------------------------------------------------------------------------
+CRITICAL BUG 3: SAH Split-Value Extrapolation Flaw
+--------------------------------------------------------------------------------
+Location: MotionKDTree.cpp
+Symptom: KD-Tree search performance degrades over large datasets, dropping from 
+         efficient O(log n) sorting down to linear O(n) brute-force scans.
+
+The Cause:
+Inside MotionKDTree::BuildWithSAHRecursive, your Surface Area Heuristics (SAH) metric 
+splits space along uniform float intervals across all feature vector dimensions. 
+When this optimization algorithm encounters binary categorical states—specifically 
+the foot plant parameters at index 4 and 5 (which only contain discrete values 
+0.0f or 1.0f)—the generated bin width evaluates to fractional positions like 
+0.333f or 0.666f. 
+
+Your index partitioning applies a strict inequality check:
+   if (value < node->splitValue) { leftIndices.push_back(idx); }
+   else { rightIndices.push_back(idx); }
+
+A split position at 0.333f successfully pushes unplanted states left and planted states 
+right. However, subsequent recursive calls down that child branch continue to evaluate 
+the exact same axis because it yields a zero-variance set. The sub-tree fails to partition 
+properly, spawning degenerate, empty nodes and forcing the builder to allocate massive 
+flat leaf structures.
+
+The Fix:
+Inject a categorical escape branch into MotionKDTree::FindBestSplit to force the 
+SAH partitioning framework to divide discrete binary states directly down the middle.
+
+```cpp
+// Inject this check inside the feature-dimension axis loop of MotionKDTree::FindBestSplit:
+if (axis == 4 || axis == 5) {
+    // Binary categorical states (Foot Plants) must split exactly down the middle at 0.5f
+    float cost = SAH_TRAVERSAL_COST + (indices.size() * 0.5f * SAH_INTERSECTION_COST);
+    if (cost < bestSplit.bestCost) {
+        bestSplit.bestAxis = axis;
+        bestSplit.bestBin = numBins / 2; // Partition cleanly at the 50% boundary
+        bestSplit.bestCost = cost;
+    }
+    continue; // Skip standard floating point continuous binning
+}
+```
+
+--------------------------------------------------------------------------------
+CRITICAL BUG 4: Non-Owning Database Blend Memory Leak
+--------------------------------------------------------------------------------
+Location: MotionMatcher.cpp
+Symptom: Standalone client memory consumption expands continuously over prolonged 
+         gameplay loops when frequently changing movement modes.
+
+The Cause:
+Inside MotionMatcher::UpdateDatabaseBlend, you monitor context crossfades to update 
+index pointer assignments once the blend completes:
+   if (pendingDatabaseIsRef && pendingDatabaseRef) {
+       currentDatabaseRef = pendingDatabaseRef;
+       currentDatabaseName = "External";
+       pendingDatabaseRef = nullptr;
+       pendingDatabaseIsRef = false;
+   }
+
+When transitioning from an owned database to an external reference, you safely point 
+currentDatabaseRef to the raw address of the external container. However, you fail 
+to clear or free the resources wrapped by the unique_ptr container inside the primary 
+`database` slot. The previous animation asset memory allocation is orphaned, producing 
+a silent memory leak.
+
+The Fix:
+Explicitly clear or reset the primary owned database structure upon completing a 
+non-owning reference transition.
+
+```cpp
+// Update the non-owning block inside MotionMatcher::UpdateDatabaseBlend to ensure cleanup:
+if (pendingDatabaseIsRef && pendingDatabaseRef) {
+    currentDatabaseRef = pendingDatabaseRef;
+    currentDatabaseName = "External";
+    
+    // CRITICAL BUGFIX: Release previous internal assets to prevent memory accumulation leaks
+    if (database) {
+        database->Clear(); 
+    }
+    
+    pendingDatabaseRef = nullptr;
+    pendingDatabaseIsRef = false;
+}
+```
+
+================================================================================
+3. COMPLETE ENGINE INTEGRATED IMPLEMENTATIONS
+================================================================================
+
+REFACTORED TRACK BLENDING REWRITE: INTEGRATED COSTRUCT FOR ANIMATOR.CPP
+--------------------------------------------------------------------------------
+This rewrite replaces the recursive multi-clip tree traversal loop within 
+Animator::Update. It samples joint configurations into a flat local track, 
+merges all weights, simplifies calculations to a single tree traversal per frame, 
+and ensures parent space configurations remain untouched for downstream layer adjustments.
+
+```cpp
+void Animator::Update(float dt)
+{
+    if (!skeleton) {
+        std::cerr << "[Animator::Update] ERROR: No skeleton!
+";
+        return;
+    }
+
+    prevBoneWorldPos = currBoneWorldPos;
+
+    if (!activeAnimations.empty())
+    {
+        size_t numBones = finalBoneMatrices.size();
+        
+        // Step 1: Allocate flat local TRS track data
+        std::vector<BoneTRS> blendedTRS(numBones);
+        std::vector<glm::vec3> accTrans(numBones, glm::vec3(0.0f));
+        std::vector<glm::vec3> accScale(numBones, glm::vec3(0.0f));
+        std::vector<glm::quat> accRot(numBones, glm::quat(0.0f, 0.0f, 0.0f, 0.0f));
+        std::vector<float> accW(numBones, 0.0f);
+        
+        // Step 2: Accumulate layer configuration arrays into local track fields
+        for (const auto& layer : activeAnimations) {
+            if (!layer.animation || !layer.enabled || layer.weight <= 0.0f) continue;
+            
+            std::vector<BoneTRS> animTRS;
+            EvaluateNodeTRS(skeleton->rootNode, glm::mat4(1.0f), layer.animation, layer.time, animTRS);
+            
+            size_t blendCount = std::min(numBones, animTRS.size());
+            for (size_t j = 0; j < blendCount; j++) {
+                bool boneAffected = (j < layer.boneMask.size()) ? layer.boneMask[j] : true;
+                if (!boneAffected) continue;
+
+                float factor = layer.weight;
+                if (accW[j] > 0.0f && glm::dot(accRot[j], animTRS[j].rotation) < 0.0f) {
+                    animTRS[j].rotation = -animTRS[j].rotation;
+                }
+                
+                if (layer.additive) {
+                    // Final Local Component = Base Space + (Additive Space - Reference Bind Space) * Weight
+                    glm::mat4 bindLocal = skeleton->bones[j].bindTransform;
+                    glm::vec3 bScale, bPos, bSkew; glm::quat bRot; glm::vec4 bPersp;
+                    glm::decompose(bindLocal, bScale, bRot, bPos, bSkew, bPersp);
+                    
+                    accTrans[j] += factor * (animTRS[j].translation - bPos);
+                    accRot[j]    = glm::slerp(accRot[j], accRot[j] * (animTRS[j].rotation * glm::inverse(bRot)), factor);
+                    accScale[j]  += factor * (animTRS[j].scale / (bScale + 0.0001f));
+                } else {
+                    // Standard Linear Blending Track Accumulation
+                    accTrans[j] += factor * animTRS[j].translation;
+                    accScale[j] += factor * animTRS[j].scale;
+                    accRot[j]   += factor * animTRS[j].rotation;
+                    accW[j]     += factor;
+                }
+            }
+        }
+        
+        // Step 3: Normalize track arrays
+        for (size_t j = 0; j < numBones; j++) {
+            if (accW[j] > 0.0f) {
+                blendedTRS[j].translation = accTrans[j] / accW[j];
+                blendedTRS[j].scale       = accScale[j] / accW[j];
+                blendedTRS[j].rotation    = glm::normalize(accRot[j]);
+                if (!std::isfinite(blendedTRS[j].rotation.w)) {
+                    blendedTRS[j].rotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+                }
+            } else {
+                // Secure structural fallback to clear bind pose components if unweighted
+                glm::mat4 bindLocal = skeleton->bones[j].bindTransform;
+                glm::vec3 bScale, bPos, bSkew; glm::quat bRot; glm::vec4 bPersp;
+                glm::decompose(bindLocal, bScale, bRot, bPos, bSkew, bPersp);
+                blendedTRS[j] = { bPos, glm::normalize(bRot), bScale };
+            }
+        }
+        
+        // Step 4: Propagate transforms through the skeleton hierarchy exactly once
+        finalBoneMatrices.assign(numBones, glm::mat4(1.0f));
+        globalBoneMatrices.assign(numBones, glm::mat4(1.0f));
+        
+        std::function<void(const AssimpNodeData&, const glm::mat4&)> composeHierarchy;
+        composeHierarchy = [&](const AssimpNodeData& node, const glm::mat4& parentGlobal) {
+            int bIdx = node.boneIndex;
+            if (bIdx >= 0 && bIdx < static_cast<int>(numBones)) {
+                const BoneTRS& trs = blendedTRS[bIdx];
+                glm::mat4 local = glm::translate(glm::mat4(1.0f), trs.translation) *
+                                  glm::mat4_cast(trs.rotation) *
+                                  glm::scale(glm::mat4(1.0f), trs.scale);
+                
+                glm::mat4 global = parentGlobal * local;
+                glm::mat4 finalGlobal = global;
+                
+                if (static_cast<size_t>(bIdx) < ikOffsets.size() && ikOffsets[bIdx] != glm::vec3(0.0f)) {
+                    finalGlobal = global * glm::translate(glm::mat4(1.0f), ikOffsets[bIdx]);
+                }
+                
+                globalBoneMatrices[bIdx] = finalGlobal;
+                finalBoneMatrices[bIdx]  = skeleton->globalInverseTransform * finalGlobal * skeleton->bones[bIdx].offset;
+                
+                for (const auto& child : node.children) composeHierarchy(child, finalGlobal);
+            } else {
+                for (const auto& child : node.children) composeHierarchy(child, parentGlobal);
+            }
+        };
+        composeHierarchy(skeleton->rootNode, glm::mat4(1.0f));
+        
+        if (!activeAnimations.empty()) {
+            animatorTime = activeAnimations[0].time;
+        }
+    }
+    
+    // Map current joint coordinates into world frame
+    for (size_t i = 0; i < globalBoneMatrices.size(); ++i) {
+        currBoneWorldPos[i] = glm::vec3(globalBoneMatrices[i] * glm::vec4(0, 0, 0, 1));
+    }
+
+    // Root motion tracking extraction
+    rootMotionDelta = glm::vec3(0.0f);
+    int rootIdx = skeleton->rootBoneIndex;
+    glm::vec3 currRoot(0.0f);
+    bool foundRoot = false;
+
+    if (rootIdx >= 0 && rootIdx < (int)currBoneWorldPos.size()) {
+        currRoot = currBoneWorldPos[rootIdx];
+        foundRoot = true;
+    }
+
+    int hipsIdx = skeleton->GetBoneIndex("Hips");
+    if (hipsIdx >= 0 && hipsIdx < (int)currBoneWorldPos.size()) {
+        glm::vec3 hipsPos = currBoneWorldPos[hipsIdx];
+        if (!hasPrevRoot) {
+            prevRootPos = hipsPos;
+            hasPrevRoot = true;
+            currRoot = hipsPos;
+            foundRoot = true;
+        } else {
+            glm::vec3 hipsMotion = hipsPos - prevRootPos;
+            if (glm::length(hipsMotion) > 0.001f) {
+                currRoot = hipsPos;
+                foundRoot = true;
+            }
+        }
+    }
+
+    if (foundRoot) {
+        if (!hasPrevRoot) {
+            prevRootPos = currRoot;
+            hasPrevRoot = true;
+        } else {
+            rootMotionDelta = currRoot - prevRootPos;
+            prevRootPos = currRoot;
+        }
+        rootMotionDelta.y = 0.0f; // Lock translation strictly onto XZ plane
+    }
+
+    // Free fully faded layers
+    if (activeAnimations.size() > 4) {
+        activeAnimations.erase(
+            std::remove_if(activeAnimations.begin(), activeAnimations.end(),
+                [](const AnimationLayer& layer) { 
+                    return layer.weight < 0.01f && layer.targetWeight < 0.01f; 
+                }),
+            activeAnimations.end());
+    }
+}
+```
+
+================================================================================
+4. PRODUCTION MAINTENANCE & BEST PRACTICES
+================================================================================
+- Continuous Integration Pipeline Verification: Always run `make test` via the 
+  `--gtest_filter=Animation*` module filter to verify that continuous local TRS 
+  re-allocations do not disrupt event loops or trigger structural timing bugs.
+- Art Asset Pipeline Scaling Limitations: Ensure your asset export tool constraints 
+  never introduce negative scaling keys into joint channels. Negative signs are 
+  dropped by length calculations inside matrix decomposition routines, causing mirror 
+  joint channels to distort.
+- Feature Space Optimization Scaling: When matching arrays expand past 50,000 
+  frames, use 16-bit float quantization routines inside your Struct-of-Arrays (SoA) 
+  containers. This shrinks the overall memory footprint to half its size, enhancing 
+  performance.
+================================================================================

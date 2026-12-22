@@ -1,0 +1,707 @@
+Your updated shaders (terrain_splat.tesc, .tese, .frag) explain all three visual artifacts you are seeing right now:
+
+1. Why Tessellation "Doesn't Do Much Unless There Are Slopes" (And Actually Under-Tessellates)
+
+Look at two lines in terrain_splat.tesc (lines 95–107):
+1. The viewportSize.y Division Bug (Line 95):glsl
+float edge01 = distance(v0.xyz, v1.xyz) * fy / max(distance(uViewPos, (v0 + v1) * 0.5), 0.1) / viewportSize.y * 0.5;
+Use code with caution.
+You divided by viewportSize.y (1080.0) instead of multiplying by it!
+	• Even at 1 meter away, edge01 evaluates to ~0.0005, so clamp(edge01 / 6.0, 1.0, 64.0) always clamps to 1.0 (zero tessellation!) across the entire terrain.
+	• Meanwhile, uViewPos (world space) is compared against v0 (view space), mixing coordinate spaces.
+2. Flat Ground Has Zero Micro-Detail (terrain_splat.tese line 102):
+In terrain_splat.tese, you wrote if (slope > 0.3) { cragDetail = ... } and if (slope > 0.2) { layerDisplacement = ... }. So flat/gentle ground (slope <= 0.2) gets zero procedural displacement even when tessellated, making flat areas look like a smooth ramp while only steep slopes get crags.
+
+Fix 1: Fix the Screen-Space Formula & Add Subtle Ground Undulation
+
+In terrain_splat.tesc (lines 95–107), multiply by viewportSize.y * 0.5 and use view-space distance (length((v0 + v1) * 0.5)):
+glsl
+float projScale = fy * (viewportSize.y * 0.5);
+float edge01 = (distance(v0, v1) * projScale) / max(length((v0 + v1) * 0.5), 0.5);
+float edge12 = (distance(v1, v2) * projScale) / max(length((v1 + v2) * 0.5), 0.5);
+float edge20 = (distance(v2, v0) * projScale) / max(length((v2 + v0) * 0.5), 0.5);
+
+float pixelsPerTri = 8.0; // 1 triangle every ~8 screen pixels
+gl_TessLevelOuter[0] = clamp(edge01 / pixelsPerTri, 1.0, 32.0);
+gl_TessLevelOuter[1] = clamp(edge12 / pixelsPerTri, 1.0, 32.0);
+gl_TessLevelOuter[2] = clamp(edge20 / pixelsPerTri, 1.0, 32.0);
+gl_TessLevelInner[0] = max(gl_TessLevelOuter[0], max(gl_TessLevelOuter[1], gl_TessLevelOuter[2]));
+Use code with caution.
+And in terrain_splat.tese, replace the sin(dot(p, ...)) white-noise hash in ridgedNoise() (which produces high-frequency static/spikes) with smooth gradient/value Perlin noise so undulating dirt mounds and rock strata deform smoothly across flat and sloped ground alike.
+
+2. Why You See the Repeating 8m Pattern Grid & Y-Axis Tiling
+
+Look at terrain_splat.frag lines 291–292 and 347–368:
+1. The 8-Meter Repeating Grid (uvXZ = vWorldUV):
+Every single fragment samples uAlbedoLayers, uNormalLayers, and uRoughLayers at worldXZ / 8.0 with the exact same orientation. Across a broad hill or valley, the eye immediately spots the repeating 8m square pattern.
+2. The Y-Axis Cliff Stretching (uvY = vec2(vWorldPos.z, vWorldPos.y) / uTexScale):
+uvY only projects along the X-facing wall (Z, Y), ignoring Z-facing walls (X, Y)—so cliffs facing North/South stretch along the Y-axis!
+
+Fix 2: Dual-Scale Rotated UV Breakup + True 3-Axis Triplanar Projection
+
+In terrain_splat.frag, replace the single-scale sampleAlbedo / sampleNormal / sampleR with true 3-axis triplanar + rotated macro-scale UV breakup (eliminates both the 8m grid and Y-axis stretching completely):
+glsl
+// Rotated macro UV (breaks up the 8m tile grid with a 3.7x larger rotated octave)
+vec2 rotateUV(vec2 uv) {
+    return mat2(0.8, -0.6, 0.6, 0.8) * (uv * 0.27) + vec2(0.37, 0.19);
+}
+
+// Smooth macro noise mask so the transition between fine and rotated tiles is organic
+float macroBlendMask(vec2 worldXZ) {
+    vec2 p = worldXZ * 0.04;
+    return 0.5 + 0.5 * sin(p.x + sin(p.y * 1.3)) * cos(p.y + cos(p.x * 1.7));
+}
+
+// True 3-axis triplanar + anti-tiling sampler
+vec3 sampleAlbedoAntiTile(sampler2D tex, vec3 worldPos, vec3 Ngeom, float texScale) {
+    vec3 blend = pow(abs(Ngeom), vec3(4.0));
+    blend /= max(blend.x + blend.y + blend.z, 1e-4);
+
+    vec2 uvX = worldPos.zy / texScale; // X-facing walls
+    vec2 uvY = worldPos.xz / texScale; // Ground (XZ)
+    vec2 uvZ = worldPos.xy / texScale; // Z-facing walls
+
+    float m = macroBlendMask(worldPos.xz);
+
+    vec3 colX = mix(texture(tex, uvX).rgb, texture(tex, rotateUV(uvX)).rgb, m);
+    vec3 colY = mix(texture(tex, uvY).rgb, texture(tex, rotateUV(uvY)).rgb, m);
+    vec3 colZ = mix(texture(tex, uvZ).rgb, texture(tex, rotateUV(uvZ)).rgb, m);
+
+    return colX * blend.x + colY * blend.y + colZ * blend.z;
+}
+Use code with caution.
+Apply that same 3-axis + rotateUV blend to sampleNormal and sampleR, and you will immediately see:
+• Zero 8m checkerboard grid across wide landscapes (even with POM turned up).
+• Zero Y-axis vertical smearing on North/South or East/West cliff faces.
+• True screen-space tessellation kicking in near the camera once viewportSize.y is multiplied instead of divided.
+Would you like the complete updated terrain_splat.tesc and terrain_splat.frag blocks ready to paste in with the viewportSize.y fix, smooth value noise, and 3-axis anti-tiling?
+
+
+Here are the complete, drop-in replacements for terrain_splat.tesc, terrain_splat.tese, and terrain_splat.frag.
+These fix:
+1. The viewportSize.y division bug & coordinate-space mismatch in terrain_splat.tesc so screen-space tessellation actually subdivides near the camera and on steep cliffs.
+2. Smooth 2D Gradient/Value Perlin noise in terrain_splat.tese (replacing the sin() white-noise hash) so flat ground gets gentle organic undulation while steep cliffs get layered rock strata without spiky artifacts.
+3. True 3-axis triplanar mapping + rotated dual-scale anti-tiling in terrain_splat.frag, eliminating both the repeating 8m grid pattern and Y-axis cliff stretching.
+
+1. shaderSystem/terrain_splat.tesc
+
+glsl
+#version 430 core
+layout(vertices = 3) out;
+
+layout(location=0) in vec3 vWorldPos[];
+layout(location=1) in vec3 vWorldNormal[];
+layout(location=2) in vec2 vWorldUV[];
+layout(location=3) in vec3 vViewDir[];
+layout(location=4) in float vSkirtDrop[];
+layout(location=5) in float vWorldCurvature[];
+
+layout(location=0) out vec3 tcWorldPos[];
+layout(location=1) out vec3 tcWorldNormal[];
+layout(location=2) out vec2 tcWorldUV[];
+layout(location=3) out vec3 tcViewDir[];
+layout(location=4) out float tcSkirtDrop[];
+layout(location=5) out float tcWorldCurvature[];
+
+uniform vec3 uViewPos;
+uniform mat4 uView;
+uniform mat4 uProjection;
+uniform float uTessFactorOuter; // e.g. 32.0
+uniform float uTessFactorInner; // e.g. 32.0
+uniform float uTessFadeDist;    // e.g. 60.0
+uniform float uWaterLevel;
+
+void main() {
+    tcWorldPos[gl_InvocationID]       = vWorldPos[gl_InvocationID];
+    tcWorldNormal[gl_InvocationID]    = vWorldNormal[gl_InvocationID];
+    tcWorldUV[gl_InvocationID]        = vWorldUV[gl_InvocationID];
+    tcViewDir[gl_InvocationID]        = vViewDir[gl_InvocationID];
+    tcSkirtDrop[gl_InvocationID]      = vSkirtDrop[gl_InvocationID];
+    tcWorldCurvature[gl_InvocationID] = vWorldCurvature[gl_InvocationID];
+
+    if (gl_InvocationID == 0) {
+        // 1. Back-face culling (keep generous margin for displaced cliff peaks)
+        vec3 edge1 = vWorldPos[1] - vWorldPos[0];
+        vec3 edge2 = vWorldPos[2] - vWorldPos[0];
+        vec3 patchNormal = normalize(cross(edge1, edge2));
+        vec3 patchCenter = (vWorldPos[0] + vWorldPos[1] + vWorldPos[2]) / 3.0;
+        vec3 viewDir = normalize(uViewPos - patchCenter);
+        if (dot(patchNormal, viewDir) < -0.35) {
+            gl_TessLevelOuter[0] = 1.0;
+            gl_TessLevelOuter[1] = 1.0;
+            gl_TessLevelOuter[2] = 1.0;
+            gl_TessLevelInner[0] = 1.0;
+            return;
+        }
+
+        // 2. Underwater patch collapse
+        if (vWorldPos[0].y < (uWaterLevel - 2.0) &&
+            vWorldPos[1].y < (uWaterLevel - 2.0) &&
+            vWorldPos[2].y < (uWaterLevel - 2.0)) {
+            gl_TessLevelOuter[0] = 1.0;
+            gl_TessLevelOuter[1] = 1.0;
+            gl_TessLevelOuter[2] = 1.0;
+            gl_TessLevelInner[0] = 1.0;
+            return;
+        }
+
+        // 3. Screen-space projected edge-length tessellation
+        // Note: In OpenGL triangles, Outer[0] is opposite vertex 0 (edge 1-2),
+        // Outer[1] is opposite vertex 1 (edge 2-0), Outer[2] is opposite vertex 2 (edge 0-1).
+        vec3 v0 = (uView * vec4(vWorldPos[0], 1.0)).xyz;
+        vec3 v1 = (uView * vec4(vWorldPos[1], 1.0)).xyz;
+        vec3 v2 = (uView * vec4(vWorldPos[2], 1.0)).xyz;
+
+        float fy = uProjection[1][1];
+        float viewportHeight = 1080.0;
+        float projScale = fy * (viewportHeight * 0.5);
+
+        float dist12 = max(length((v1 + v2) * 0.5), 0.5);
+        float dist20 = max(length((v2 + v0) * 0.5), 0.5);
+        float dist01 = max(length((v0 + v1) * 0.5), 0.5);
+
+        float pxEdge12 = (distance(v1, v2) * projScale) / dist12;
+        float pxEdge20 = (distance(v2, v0) * projScale) / dist20;
+        float pxEdge01 = (distance(v0, v1) * projScale) / dist01;
+
+        float maxOuter = max(uTessFactorOuter, 1.0);
+        float maxInner = max(uTessFactorInner, 1.0);
+        float pixelsPerTri = 8.0; // Target ~8 pixels per subdivided triangle edge
+
+        float t0 = clamp(pxEdge12 / pixelsPerTri, 1.0, maxOuter);
+        float t1 = clamp(pxEdge20 / pixelsPerTri, 1.0, maxOuter);
+        float t2 = clamp(pxEdge01 / pixelsPerTri, 1.0, maxOuter);
+
+        gl_TessLevelOuter[0] = t0;
+        gl_TessLevelOuter[1] = t1;
+        gl_TessLevelOuter[2] = t2;
+        gl_TessLevelInner[0] = clamp((t0 + t1 + t2) / 3.0, 1.0, maxInner);
+    }
+}
+Use code with caution.
+
+2. shaderSystem/terrain_splat.tese
+
+glsl
+#version 430 core
+layout(triangles, ccw, fractional_even_spacing) in;
+
+layout(location=0) in vec3 tcWorldPos[];
+layout(location=1) in vec3 tcWorldNormal[];
+layout(location=2) in vec2 tcWorldUV[];
+layout(location=3) in vec3 tcViewDir[];
+layout(location=4) in float tcSkirtDrop[];
+layout(location=5) in float tcWorldCurvature[];
+
+layout(location=0) out vec3 vWorldPos;
+layout(location=1) out vec3 vWorldNormal;
+layout(location=2) out vec2 vWorldUV;
+layout(location=3) out vec3 vViewDir;
+layout(location=4) out float vSkirtDrop;
+layout(location=5) out float vWorldCurvature;
+
+uniform mat4 uView;
+uniform mat4 uProjection;
+uniform vec3 uViewPos;
+uniform sampler2D uHeightMap;
+uniform vec2 uHeightMapSize;
+uniform float uTexScale;
+uniform float uHeightScale;
+
+vec2 toHeightUV(vec2 worldXZ) {
+    return (worldXZ + 0.5) / uHeightMapSize;
+}
+
+float sampleBaseHeight(vec2 worldXZ) {
+    return texture(uHeightMap, toHeightUV(worldXZ)).r;
+}
+
+// Smooth 2D value noise (avoids high-frequency sin() static spikes)
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float smoothNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Smooth ridged fBm for geological rock strata & natural ground undulation
+float ridgedFbm(vec2 p) {
+    float sum = 0.0;
+    float amp = 0.5;
+    float freq = 1.0;
+    mat2 rot = mat2(0.8, -0.6, 0.6, 0.8);
+    for (int i = 0; i < 3; ++i) {
+        float n = 1.0 - abs(smoothNoise(p * freq) * 2.0 - 1.0);
+        sum += (n * n) * amp;
+        p = rot * p;
+        freq *= 2.07;
+        amp *= 0.48;
+    }
+    return sum;
+}
+
+// Combined height function (heightmap + slope-aware micro-relief)
+// Kept coherent so normal stencil and displacement match 1:1.
+float evalDetailedHeight(vec2 worldXZ, float distFade) {
+    float baseH = sampleBaseHeight(worldXZ);
+    if (distFade <= 0.001) return baseH;
+
+    // Estimate macro slope from heightmap
+    const float ks = 0.5;
+    float dx = (sampleBaseHeight(worldXZ + vec2(ks, 0.0)) - sampleBaseHeight(worldXZ - vec2(ks, 0.0))) / (2.0 * ks);
+    float dz = (sampleBaseHeight(worldXZ + vec2(0.0, ks)) - sampleBaseHeight(worldXZ - vec2(0.0, ks))) / (2.0 * ks);
+    float slope = 1.0 - normalize(vec3(-dx, 1.0, -dz)).y;
+
+    // Gentle undulation on flat ground (~2cm, safe for foot IK) + stronger crags on cliffs (~14cm)
+    float detailAmp = mix(0.02, 0.14, smoothstep(0.15, 0.55, slope));
+    float relief = (ridgedFbm(worldXZ * 0.45) - 0.45) * detailAmp * distFade;
+    return baseH + relief;
+}
+
+void main() {
+    vec2 worldXZ = gl_TessCoord.x * tcWorldPos[0].xz
+                 + gl_TessCoord.y * tcWorldPos[1].xz
+                 + gl_TessCoord.z * tcWorldPos[2].xz;
+
+    float skirtDrop = gl_TessCoord.x * tcSkirtDrop[0]
+                    + gl_TessCoord.y * tcSkirtDrop[1]
+                    + gl_TessCoord.z * tcSkirtDrop[2];
+
+    float camDist  = distance(uViewPos.xz, worldXZ);
+    float distFade = 1.0 - smoothstep(20.0, 75.0, camDist);
+
+    // Sample center + 4 neighbors for tight normal and curvature
+    const float k = 0.25;
+    float hC = evalDetailedHeight(worldXZ, distFade);
+    float hL = evalDetailedHeight(worldXZ + vec2(-k, 0.0), distFade);
+    float hR = evalDetailedHeight(worldXZ + vec2(+k, 0.0), distFade);
+    float hD = evalDetailedHeight(worldXZ + vec2(0.0, -k), distFade);
+    float hU = evalDetailedHeight(worldXZ + vec2(0.0, +k), distFade);
+
+    float dhdx = (hR - hL) / (2.0 * k);
+    float dhdz = (hU - hD) / (2.0 * k);
+
+    vec3 worldPos = vec3(worldXZ.x, hC + skirtDrop, worldXZ.y);
+
+    vWorldPos       = worldPos;
+    vWorldNormal    = normalize(vec3(-dhdx, 1.0, -dhdz));
+    vWorldUV        = worldXZ / max(uTexScale, 1e-4);
+    vViewDir        = uViewPos - worldPos;
+    vSkirtDrop      = skirtDrop;
+    vWorldCurvature = clamp((hC - 0.25 * (hL + hR + hD + hU)) * 4.0, -1.0, 1.0);
+
+    gl_Position = uProjection * uView * vec4(worldPos, 1.0);
+}
+Use code with caution.
+
+3. shaderSystem/terrain_splat.frag
+
+glsl
+#version 430 core
+
+layout(location=0) in vec3 vWorldPos;
+layout(location=1) in vec3 vWorldNormal;
+layout(location=2) in vec2 vWorldUV;
+layout(location=3) in vec3 vViewDir;
+layout(location=4) in float vSkirtDrop;
+layout(location=5) in float vWorldCurvature;
+
+out vec4 FragColor;
+
+uniform sampler2D uHeightMap;
+
+uniform sampler2D uAlbedoLayers[4];
+uniform sampler2D uNormalLayers[4];
+uniform sampler2D uRoughLayers[4];
+uniform sampler2D uAOLayers[4];
+uniform sampler2D uHeightLayers[4];
+
+uniform vec4  uLayerHeight;
+uniform vec4  uLayerBlendWidth;
+uniform vec4  uLayerSlope;
+uniform float uLayerSharpness;
+uniform vec3  uLayerTint[4];
+uniform float uLayerRough[4];
+uniform float uLayerMetal[4];
+uniform float uLayerAo[4];
+uniform float uNormalStrength;
+uniform float uTexScale;
+
+uniform sampler2D uSplatMap;
+uniform float     uUseSplatMap;
+
+uniform mat4  uView;
+uniform vec3  uLightDir;
+uniform vec3  uSunColor;
+uniform float uSunIntensity;
+uniform vec3  uViewPos;
+uniform float uWaterLevel;
+
+uniform float uParallaxScale;
+uniform float uHeightScale;
+uniform vec2  uHeightMapSize;
+
+uniform sampler2DArray uShadowMapArray;
+uniform float uCascadeSplits[3];
+uniform mat4  uLightSpaceMatrix[3];
+uniform float uShadowEnabled;
+
+uniform vec3  uFogColorHorizon;
+uniform vec3  uFogColorZenith;
+uniform float uFogNear;
+uniform float uFogFar;
+uniform float uFogHeight;
+uniform float uFogHeightFalloff;
+uniform float uFogMaxOpacity;
+uniform float uFogEnabled;
+
+uniform vec3  uGroundBounce;
+uniform vec3  uSkyTint;
+uniform float uAmbientStrength;
+uniform float uDetailNormalStrength;
+uniform float uSkyLightStrength;
+
+const float PI      = 3.14159265359;
+const float FLT_EPS = 1e-4;
+
+// ----------------------------------------------------------------------------
+// Anti-tiling dual-scale rotated UV helpers (eliminates the 8m grid pattern)
+// ----------------------------------------------------------------------------
+vec2 rotateMacroUV(vec2 uv) {
+    // Rotate by ~37 deg and scale by 0.27 so macro variation never aligns with the 8m grid
+    return mat2(0.7986, -0.6018, 0.6018, 0.7986) * (uv * 0.27) + vec2(0.37, 0.19);
+}
+
+float computeMacroMask(vec2 worldXZ) {
+    vec2 p = worldXZ * 0.035;
+    float wave = sin(p.x + sin(p.y * 1.37)) * cos(p.y + cos(p.x * 1.73));
+    return smoothstep(-0.6, 0.6, wave);
+}
+
+// ----------------------------------------------------------------------------
+// POM height helpers
+// ----------------------------------------------------------------------------
+float layerHeight(sampler2D tex, vec2 uv, vec2 uvDx, vec2 uvDy) {
+    return clamp(textureGrad(tex, uv, uvDx, uvDy).r, 0.0, 1.0);
+}
+
+float blendedLayerHeight(vec4 w, vec2 uv, vec2 uvDx, vec2 uvDy) {
+    return w.x * layerHeight(uHeightLayers[0], uv, uvDx, uvDy)
+         + w.y * layerHeight(uHeightLayers[1], uv, uvDx, uvDy)
+         + w.z * layerHeight(uHeightLayers[2], uv, uvDx, uvDy)
+         + w.w * layerHeight(uHeightLayers[3], uv, uvDx, uvDy);
+}
+
+// ----------------------------------------------------------------------------
+// Cook-Torrance BRDF
+// ----------------------------------------------------------------------------
+float DistributionGGX(vec3 N, vec3 H, float rough) {
+    float a  = rough * rough;
+    float a2 = a * a;
+    float NdotH = max(dot(N, H), 0.0);
+    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    d = max(d, FLT_EPS);
+    return max(a2, FLT_EPS) / (PI * d * d);
+}
+
+float GeometrySchlick(float NdotV, float rough) {
+    float r  = rough + 1.0;
+    float k  = (r * r) / 8.0;
+    return NdotV / max(NdotV * (1.0 - k) + k, FLT_EPS);
+}
+
+float GeometrySmith(vec3 N, vec3 V, vec3 L, float rough) {
+    return GeometrySchlick(max(dot(N, V), 0.0), rough) *
+           GeometrySchlick(max(dot(N, L), 0.0), rough);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+// ----------------------------------------------------------------------------
+// CSM Shadows
+// ----------------------------------------------------------------------------
+float SampleCascadePCF(int cascadeIndex, float depth, vec2 baseUV) {
+    vec2 texelSize = 1.0 / vec2(textureSize(uShadowMapArray, 0).xy);
+    float shadow = 0.0;
+    for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+            float pcfDepth = texture(uShadowMapArray,
+                vec3(baseUV + vec2(x, y) * texelSize, float(cascadeIndex))).r;
+            shadow += depth > pcfDepth ? 1.0 : 0.0;
+        }
+    }
+    return shadow / 9.0;
+}
+
+float CascadeShadow(int cascadeIndex, vec3 fragPosWorld, vec3 N, float NdotL) {
+    vec4 ls = uLightSpaceMatrix[cascadeIndex] * vec4(fragPosWorld, 1.0);
+    vec3 pc = ls.xyz / ls.w;
+    pc = pc * 0.5 + 0.5;
+
+    if (pc.z > 1.0 || pc.z < 0.0 ||
+        pc.x < 0.0 || pc.x > 1.0 || pc.y < 0.0 || pc.y > 1.0) {
+        return 0.0;
+    }
+
+    float bias = max(0.0016 + 0.0022 * (1.0 - NdotL), 0.0006);
+    return SampleCascadePCF(cascadeIndex, pc.z - bias, pc.xy);
+}
+
+float ShadowCalculationCSM(vec3 fragPosWorld, vec3 N, vec3 L) {
+    float fragDepth = -(uView * vec4(fragPosWorld, 1.0)).z;
+
+    int cascadeIndex = 2;
+    for (int i = 0; i < 3; ++i) {
+        if (fragDepth < uCascadeSplits[i]) {
+            cascadeIndex = i;
+            break;
+        }
+    }
+
+    float NdotL = max(dot(N, L), 0.0);
+    float shadow = CascadeShadow(cascadeIndex, fragPosWorld, N, NdotL);
+
+    if (cascadeIndex < 2) {
+        float nearSplit = (cascadeIndex == 0) ? 0.0 : uCascadeSplits[cascadeIndex - 1];
+        float span      = max(uCascadeSplits[cascadeIndex] - nearSplit, 1e-3);
+        float blend     = smoothstep(uCascadeSplits[cascadeIndex] - span * 0.15,
+                                     uCascadeSplits[cascadeIndex], fragDepth);
+        if (blend > 0.0) {
+            float nextShadow = CascadeShadow(cascadeIndex + 1, fragPosWorld, N, NdotL);
+            shadow = mix(shadow, nextShadow, blend);
+        }
+    }
+    return clamp(shadow, 0.0, 1.0);
+}
+
+// ----------------------------------------------------------------------------
+// Splat Weighting
+// ----------------------------------------------------------------------------
+vec4 computeSplatWeights(float height, float slope, vec2 worldUV) {
+    vec4 hw = 1.0 - abs(height - uLayerHeight) / max(uLayerBlendWidth, 0.01);
+    hw = max(hw, 0.0);
+    hw = pow(hw, vec4(uLayerSharpness));
+
+    vec4 sw = mix(vec4(1.0 - slope), vec4(slope), uLayerSlope);
+    vec4 w  = hw * sw;
+
+    if (uUseSplatMap > 0.5) {
+        w *= texture(uSplatMap, worldUV).rgba;
+    }
+
+    float s = w.x + w.y + w.z + w.w;
+    if (s < FLT_EPS) return vec4(0.25);
+    return w / s;
+}
+
+// ----------------------------------------------------------------------------
+// True 3-Axis Triplanar + Rotated Macro Anti-Tiling Samplers
+// Fixes both the 8m grid pattern and Y-axis cliff stretching on all wall faces.
+// ----------------------------------------------------------------------------
+vec3 sampleAlbedoTri(sampler2D tex, vec2 uvX, vec2 uvY, vec2 uvZ, vec3 triBlend, float macroMask) {
+    vec3 cX = mix(texture(tex, uvX).rgb, texture(tex, rotateMacroUV(uvX)).rgb, macroMask);
+    vec3 cY = mix(texture(tex, uvY).rgb, texture(tex, rotateMacroUV(uvY)).rgb, macroMask);
+    vec3 cZ = mix(texture(tex, uvZ).rgb, texture(tex, rotateMacroUV(uvZ)).rgb, macroMask);
+    return cX * triBlend.x + cY * triBlend.y + cZ * triBlend.z;
+}
+
+vec3 sampleNormalTri(sampler2D tex, vec2 uvX, vec2 uvY, vec2 uvZ, vec3 triBlend, float macroMask) {
+    vec3 nX = mix(texture(tex, uvX).rgb, texture(tex, rotateMacroUV(uvX)).rgb, macroMask) * 2.0 - 1.0;
+    vec3 nY = mix(texture(tex, uvY).rgb, texture(tex, rotateMacroUV(uvY)).rgb, macroMask) * 2.0 - 1.0;
+    vec3 nZ = mix(texture(tex, uvZ).rgb, texture(tex, rotateMacroUV(uvZ)).rgb, macroMask) * 2.0 - 1.0;
+    return normalize(nX * triBlend.x + nY * triBlend.y + nZ * triBlend.z);
+}
+
+float sampleRTri(sampler2D tex, vec2 uvX, vec2 uvY, vec2 uvZ, vec3 triBlend, float macroMask) {
+    float rX = mix(texture(tex, uvX).r, texture(tex, rotateMacroUV(uvX)).r, macroMask);
+    float rY = mix(texture(tex, uvY).r, texture(tex, rotateMacroUV(uvY)).r, macroMask);
+    float rZ = mix(texture(tex, uvZ).r, texture(tex, rotateMacroUV(uvZ)).r, macroMask);
+    return rX * triBlend.x + rY * triBlend.y + rZ * triBlend.z;
+}
+
+vec3 composeNormal(vec3 detailTangent, vec3 geomNormal, float strength) {
+    if (strength < FLT_EPS) return normalize(geomNormal);
+    vec3 N = normalize(geomNormal);
+    vec3 T = abs(N.y) < 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+    vec3 B = normalize(cross(N, T));
+    T = normalize(cross(B, N));
+    mat3 TBN = mat3(T, B, N);
+    return normalize(N + TBN * detailTangent * strength);
+}
+
+vec3 heightFog(vec3 color, vec3 worldPos, vec3 viewPos, vec3 viewDir) {
+    float dist = distance(worldPos, viewPos);
+    float heightFactor = exp(-max(0.0, worldPos.y - uFogHeight) * uFogHeightFalloff);
+    float distFactor = smoothstep(uFogNear, uFogFar, dist);
+    float fogFactor = 1.0 - exp(-heightFactor * distFactor);
+    fogFactor = clamp(fogFactor, 0.0, uFogMaxOpacity);
+
+    float up = clamp(viewDir.y, 0.0, 1.0);
+    vec3 fogTint = mix(uFogColorHorizon, uFogColorZenith, up);
+    return mix(color, fogTint, fogFactor);
+}
+
+vec2 CalculateTerrainPOM(vec2 detailUV, vec3 viewDirWorld, vec4 splatWeights, float parallaxScale) {
+    if (parallaxScale <= 0.0) return detailUV;
+
+    vec3 viewDir = normalize(viewDirWorld);
+    float viewY  = abs(viewDir.y);
+
+    float distanceFade = 1.0 - smoothstep(40.0, 140.0, length(vViewDir));
+    if (distanceFade <= 0.001) return detailUV;
+
+    float safeViewY = max(viewY, 0.25);
+    vec2  tangent   = viewDir.xz / safeViewY;
+    float tanLen    = length(tangent);
+    if (tanLen > 3.0) tangent *= 3.0 / tanLen;
+
+    float scale = parallaxScale * distanceFade;
+    vec2  uvDx  = dFdx(detailUV);
+    vec2  uvDy  = dFdy(detailUV);
+
+    float numLayers  = mix(24.0, 10.0, smoothstep(0.0, 0.35, viewY));
+    float layerDepth = 1.0 / numLayers;
+Use code with caution.
+vec2  deltaUV    = tangent * (scale / numLayers);
+vec2  currentUV = detailUV;
+float H         = blendedLayerHeight(splatWeights, currentUV, uvDx, uvDy);
+float surfaceD  = 1.0 - H;
+if (surfaceD <= layerDepth) return detailUV;
+float depth    = 0.0;
+int   steps    = 0;
+int   maxSteps = int(numLayers);
+while (depth < surfaceD && steps < maxSteps) {
+currentUV -= deltaUV;
+depth     += layerDepth;
+H          = blendedLayerHeight(splatWeights, currentUV, uvDx, uvDy);
+surfaceD   = 1.0 - H;
+steps++;
+}
+if (steps >= maxSteps) return detailUV;
+vec2  prevUV      = currentUV + deltaUV;
+float prevH       = blendedLayerHeight(splatWeights, prevUV, uvDx, uvDy);
+float prevDepth   = 1.0 - prevH;
+float afterDepth  = surfaceD - depth;
+float beforeDepth = prevDepth - (depth - layerDepth);
+float denom       = afterDepth - beforeDepth;
+float weight      = (abs(denom) > 1e-4) ? clamp(afterDepth / denom, 0.0, 1.0) : 0.0;
+vec2 displacedUV = mix(currentUV, prevUV, weight);
+vec2 delta       = displacedUV - detailUV;
+float maxOffset  = max(scale * 1.5, 1e-5);
+float deltaLen   = length(delta);
+if (deltaLen > maxOffset) delta *= maxOffset / deltaLen;
+return detailUV + delta;
+}
+void main() {
+if (uWaterLevel > 0.001) {
+float immersionDepth = uWaterLevel - vWorldPos.y;
+if (immersionDepth > 12.0) {
+vec3 V = normalize(vViewDir);
+if (V.y < -0.05) discard;
+}
+}
+float height = vWorldPos.y;
+vec3  Ngeom  = normalize(vWorldNormal);
+float slope  = 1.0 - Ngeom.y;
+// 3-Axis Triplanar Weights (sharpness exponent 4.0)
+vec3 triBlend = pow(abs(Ngeom), vec3(4.0));
+triBlend /= max(triBlend.x + triBlend.y + triBlend.z, FLT_EPS);
+float invScale = 1.0 / max(uTexScale, FLT_EPS);
+vec2 uvX = vWorldPos.zy * invScale; // X-facing cliff walls
+vec2 uvY = vWorldUV;                 // Ground plane (XZ)
+vec2 uvZ = vWorldPos.xy * invScale; // Z-facing cliff walls
+vec4 w = computeSplatWeights(height, slope, uvY);
+if (uParallaxScale > 0.0) {
+uvY = CalculateTerrainPOM(uvY, vViewDir, w, uParallaxScale);
+}
+float macroMask = computeMacroMask(vWorldPos.xz);
+vec3  albedo  = vec3(0.0);
+vec3  detailN = vec3(0.0);
+float rough   = 0.0;
+float ao      = 0.0;
+float metal   = 0.0;
+// Layer 0
+albedo  += sampleAlbedoTri(uAlbedoLayers[0], uvX, uvY, uvZ, triBlend, macroMask) * uLayerTint[0] * w.x;
+detailN += sampleNormalTri(uNormalLayers[0], uvX, uvY, uvZ, triBlend, macroMask) * w.x;
+rough   += sampleRTri(uRoughLayers[0], uvX, uvY, uvZ, triBlend, macroMask) * w.x;
+ao      += sampleRTri(uAOLayers[0], uvX, uvY, uvZ, triBlend, macroMask) * w.x;
+metal   += uLayerMetal[0] * w.x;
+// Layer 1
+albedo  += sampleAlbedoTri(uAlbedoLayers[1], uvX, uvY, uvZ, triBlend, macroMask) * uLayerTint[1] * w.y;
+detailN += sampleNormalTri(uNormalLayers[1], uvX, uvY, uvZ, triBlend, macroMask) * w.y;
+rough   += sampleRTri(uRoughLayers[1], uvX, uvY, uvZ, triBlend, macroMask) * w.y;
+ao      += sampleRTri(uAOLayers[1], uvX, uvY, uvZ, triBlend, macroMask) * w.y;
+metal   += uLayerMetal[1] * w.y;
+// Layer 2
+albedo  += sampleAlbedoTri(uAlbedoLayers[2], uvX, uvY, uvZ, triBlend, macroMask) * uLayerTint[2] * w.z;
+detailN += sampleNormalTri(uNormalLayers[2], uvX, uvY, uvZ, triBlend, macroMask) * w.z;
+rough   += sampleRTri(uRoughLayers[2], uvX, uvY, uvZ, triBlend, macroMask) * w.z;
+ao      += sampleRTri(uAOLayers[2], uvX, uvY, uvZ, triBlend, macroMask) * w.z;
+metal   += uLayerMetal[2] * w.z;
+// Layer 3
+albedo  += sampleAlbedoTri(uAlbedoLayers[3], uvX, uvY, uvZ, triBlend, macroMask) * uLayerTint[3] * w.w;
+detailN += sampleNormalTri(uNormalLayers[3], uvX, uvY, uvZ, triBlend, macroMask) * w.w;
+rough   += sampleRTri(uRoughLayers[3], uvX, uvY, uvZ, triBlend, macroMask) * w.w;
+ao      += sampleRTri(uAOLayers[3], uvX, uvY, uvZ, triBlend, macroMask) * w.w;
+metal   += uLayerMetal[3] * w.w;
+// Micro-detail normal octave (rotated to prevent regular grid alignment)
+vec2 duv = mat2(0.866, -0.5, 0.5, 0.866) * (uvY * 2.3) + vec2(0.13, 0.71);
+float domW = max(w.x, max(w.y, max(w.z, w.w)));
+vec3 nDetail = vec3(0.0, 0.0, 1.0);
+if      (w.x == domW) nDetail = texture(uNormalLayers[0], duv).rgb * 2.0 - 1.0;
+else if (w.y == domW) nDetail = texture(uNormalLayers[1], duv).rgb * 2.0 - 1.0;
+else if (w.z == domW) nDetail = texture(uNormalLayers[2], duv).rgb * 2.0 - 1.0;
+else                  nDetail = texture(uNormalLayers[3], duv).rgb * 2.0 - 1.0;
+detailN += nDetail * uDetailNormalStrength;
+vec3 N = composeNormal(detailN, Ngeom, uNormalStrength);
+vec3 L = normalize(-uLightDir);
+vec3 V = normalize(vViewDir);
+vec3 H = normalize(L + V);
+float NdotL = max(dot(N, L), 0.0);
+float NdotV = max(dot(N, V), 1e-4);
+rough = clamp(rough, 0.06, 1.0);
+vec3  F0 = mix(vec3(0.04), albedo, metal);
+float D  = DistributionGGX(N, H, rough);
+float G  = GeometrySmith(N, V, L, rough);
+vec3  F  = fresnelSchlick(max(dot(H, V), 0.0), F0);
+vec3 specular = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+specular *= NdotL;
+vec3 kS = F;
+vec3 kD = (1.0 - kS) * (1.0 - metal);
+float cavity = clamp(0.7 + 0.3 * N.y + vWorldCurvature * 0.25, 0.35, 1.0);
+float shadow = (uShadowEnabled > 0.5) ? ShadowCalculationCSM(vWorldPos, N, L) : 0.0;
+float visibility = 1.0 - shadow;
+vec3 sunRadiance = uSunColor * uSunIntensity;
+vec3 Lo = (kD * albedo / PI + specular) * sunRadiance
+* (NdotL * visibility * ao * cavity);
+float upFactor = N.y * 0.5 + 0.5;
+vec3 irradiance = mix(uGroundBounce, uSkyTint, upFactor) *
+(uAmbientStrength + (1.0 - uAmbientStrength) * cavity * ao);
+float shade = 1.0 - NdotL;
+float curvatureMod = clamp(1.0 + vWorldCurvature * 0.5, 0.5, 1.5);
+irradiance += vec3(0.60, 0.52, 0.42) * shade * uSkyLightStrength * curvatureMod;
+irradiance = max(irradiance, vec3(0.03));
+vec3 ambient = irradiance * albedo + irradiance * F0 * 0.15;
+vec3 color = ambient + Lo;
+if (uFogEnabled > 0.5) {
+color = heightFog(color, vWorldPos, uViewPos, V);
+}
+FragColor = vec4(color, 1.0);
+}
+
+<FollowUp>
+Would you like me to also provide the exact C++ code blocks for **Module 2 (`MotionMatcher.cpp` & `Animator.cpp` foot-planting/leg-IK fixes)** or **Module 3 (`PhysicsSystem.h` & `Physics.cpp` world collision fixes)** next?
+</FollowUp>
+

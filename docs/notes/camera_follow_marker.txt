@@ -1,0 +1,5 @@
+<replace>
+[main]
+follow-on-select = true
+focus-gliding = idempotent
+</replace>

@@ -1,0 +1,86 @@
+The reason your procedural primitives are invisible despite the gizmos pointing directly to them is not a double-buffering artifact. It is a critical state leak and unbinding conflict between your RenderPipeline G-Buffer passes and your ViewportFramebuffer.
+By comparing your editor shaders, your RenderPipeline::renderScene, and your ViewportFramebuffer::unbind logic, two severe execution flaws emerge that mask your primitives behind black pixels or discard them entirely from the viewport texture.
+------------------------------
+## The Root Causes## 1. The Catastrophic "Save-After-Clear" Unbind Bug
+Take a look at how ViewportFramebuffer::unbind() is implemented in your editor source code:
+
+void ViewportFramebuffer::unbind() const {
+    GLint previousFbo = 0;
+    GLint previousViewport[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFbo); // Grabs state AFTER unbinding to 0!
+    glGetIntegerv(GL_VIEWPORT, previousViewport);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0); // Oops! You unbind to 0 BEFORE capturing state above
+    glViewport(previousViewport[0], previousViewport[1], ...);
+}
+
+The Conflict: Look at the sequencing! You call glBindFramebuffer(GL_FRAMEBUFFER, 0) before checking your integers if your intention was to save states, or you are accidentally querying state variables after you have already disrupted them.
+Because glBindFramebuffer(GL_FRAMEBUFFER, 0) executes before or clobbers your system routing, your code queries the un-bound default framebuffer context. This completely clobbers the active render target, routing subsequent forward passes (which draw your grid and your scene primitives) into an empty buffer space instead of your actual editor texture.
+## 2. The Multi-Layer Vertex Attribute Leak (Why Primitives Disappear)
+In render_pipeline.cpp, look at your instanced primitive pass (renderEcsPrimitivesInstanced):
+
+// You enable streaming layouts using vertex divisors:
+glVertexAttribPointer(7, 4, GL_FLOAT, GL_FALSE, ...);
+glVertexAttribDivisor(7, 1); // Changes location 7 to instanced
+glEnableVertexAttribArray(7);
+
+At the end of that loop, you clean up attribute arrays 3 through 8:
+
+for (int i = 3; i <= 8; ++i) {
+    glVertexAttribDivisor(i, 0);
+    glDisableVertexAttribArray(i);
+}
+
+The Conflict: Look back at your editor's main vertex shader (shader_manager.cpp):
+
+layout(location=0) in vec3 aPos;layout(location=1) in vec3 aNormal;layout(location=2) in vec2 aTexCoord;
+
+When you draw primitives via Mesh::Draw, you use a single non-instanced uniform pass. However, you never cleaned up attribute array 7, 8, 9, and 10 from your instanceModelRow0..3 configurations in your layout definitions! Because glVertexAttribDivisor(i, 1) remains active for vertex attributes above location 6, OpenGL expects instanced streaming data arrays.
+When your forward pass calls glDrawElements without an active instance buffer bound to those layout slots, strict drivers look for data that isn't there, throwing silent state validation errors (GL_INVALID_OPERATION) and dropping your primitives entirely from the screen.
+------------------------------
+## How to Fix It## Fix 1: Correct the Framebuffer Query Sequence
+Re-order the state collection lines in ViewportFramebuffer::unbind so you capture the true active context before changing your global bindings.
+In viewport_framebuffer.cpp, rewrite ViewportFramebuffer::unbind() exactly like this:
+
+void ViewportFramebuffer::unbind() const {
+    // 1. Capture the true active state BEFORE changing anything
+    GLint previousFbo = 0;
+    GLint previousViewport[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFbo);
+    glGetIntegerv(GL_VIEWPORT, previousViewport);
+
+    // 2. Now it is safe to unbind/restore
+    glBindFramebuffer(GL_FRAMEBUFFER, previousFbo); 
+    glViewport(previousViewport[0], previousViewport[1],
+               static_cast<GLsizei>(previousViewport[2]),
+               static_cast<GLsizei>(previousViewport[3]));
+}
+
+## Fix 2: Exhaustively Clean Up Instanced Attribute Array Divisors
+You must wipe all enabled instance matrices from locations 3 through 11 to prevent hardware layout corruption during standard forward draws.
+In render_pipeline.cpp, update the attribute cleanup loop at the bottom of RenderPipeline::renderEcsPrimitivesInstanced:
+
+        // Change this:
+        for (int i = 3; i <= 8; ++i) {
+            glVertexAttribDivisor(i, 0);
+            glDisableVertexAttribArray(i);
+        }
+
+        // To this:
+        // Exhaustively clean up locations 3-11 (Spans model matrix rows + material data + instance color)
+        for (int i = 3; i <= 11; ++i) {
+            glVertexAttribDivisor(i, 0);
+            glDisableVertexAttribArray(i);
+        }
+
+Once you apply these structural state updates and re-compile, check your interface. Let me know:
+
+* Do the primitive shapes (Cubes, Spheres, Cylinders) appear exactly where your selection gizmos sit?
+* Are there any remaining rendering issues when you toggle between your Deferred and Forward PBR paths?
+
+To ensure your scene hierarchy handles selections cleanly, let me know:
+
+* What Render Mode (0 = PBR, 1 = Unlit, 2 = Normals) are you testing with when the primitives disappear?
+* Are your primitives spawned as static meshes or do they carry per-instance animators?
+
+
+

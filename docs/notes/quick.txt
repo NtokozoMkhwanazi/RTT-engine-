@@ -1,0 +1,565 @@
+I reviewed your animation, motion matching, and IK files (Animator.cpp, MotionMatcher.cpp, FootPlantingSystem.cpp). You have two real bugs in this codebase causing the exact symptoms you described—one causing the terrain floating/contact mismatch and two causing the leg stretching and jitter.
+
+1. Why the Character Floats / Misses Terrain Contact (And Why Wireframe Looks Fine)
+
+You suspected a displacement map or physics collision issue, which is a great instinct, but the actual bug is in MotionMatcher::ApplyFootIK (MotionMatcher.cpp) and FootPlantingSystem::FootState::Update (FootPlantingSystem.cpp):
+• The Flat-Floor Bug (m_floorHeight vs m_terrainFn):
+In MotionMatcher::ApplyFootIK, you pass a single flat float m_floorHeight into footPlanting.Update(..., m_floorHeight, ...). Inside FootPlantingSystem::FootState::Update, when a foot locks, it executes:cpp
+plantedWorldPos = position;
+plantedWorldPos.y = groundHeight; // <-- Hardcoded to flat m_floorHeight!
+Use code with caution.
+Even though you pass m_terrainFn to Animator later in ApplyFootIK (animator->SetTerrainHeightFn(m_terrainFn)), Animator only uses m_terrainFn to tilt the foot's rotation (SampleTerrainNormal), never to adjust the target height plantedWorldPos.y!
+• Why wireframe looked right: On flat void (y = 0), m_floorHeight matches the ground. The moment you add a heightmapped terrain, the foot plants at the capsule's origin m_floorHeight instead of sampling m_terrainFn(footPos.x, footPos.z) at each individual foot's (X, Z) coordinates.
+• Editor Scale Mismatch: In Animator::CacheLegLengths(), scaleFactor has a hardcoded * 0.7f (ikWorldScale * 0.7f). If you scale the character in your editor, ikWorldScale updates from modelMatrix, but that hardcoded 0.7f corrupts the leg-reach math, causing the pelvis solver to miscalculate when the leg is over-extended.
+
+2. Why the Legs Stretch and Jitter (2 Bugs Fighting Each Other)
+
+
+Bug A: Double-Applied Pelvis Sink (The Stretching & Pumping Bug)
+
+In MotionMatcher::ApplyFootIK, you compute filteredPelvisSink and do both of the following in the same frame:
+1. animator->SetExternalPelvisDrop(filteredPelvisSink); (which lowers the Hips bone inside Animator::EvaluateNode)
+2. const glm::mat4 stabilizedModelMatrix = glm::translate(modelMatrix, glm::vec3(0.0f, -filteredPelvisSink, 0.0f)); (which shifts the entire modelMatrix down by filteredPelvisSink again before calling SolveLegIK)
+Because SolveLegIK multiplies globalBoneMatrices (which already has currentPelvisDropY baked into the Hips from the previous pass) by stabilizedModelMatrix (which translates down again), the hip position H is pushed down twice. The solver thinks the hip is closer to the ground than it actually is, under-bends the knee, and forces outAnkleOffsetModel to stretch the ankle to compensate.
+
+Bug B: Frame-Rate Dependent Low-Pass Filters (dt Instability)
+
+In MotionMatcher::ApplyFootIK and Animator::SolveLegIK, your smoothing alphas use raw linear multiplication (blendTrackingSpeed * dt and 10.0f * lastDeltaTime):
+• If your editor frame rate spikes or drops (e.g., dt = 0.05s during heavy terrain rendering), 45.0f * dt exceeds 1.0f (2.25f), causing glm::slerp to extrapolate past the target rotation and snap violently.
+• In Animator::SolveLegIK, dampedThighQuatL and dampedShinQuatL are static local variables shared across all characters and never reset when a foot unlocks.
+
+How to Fix Both Issues
+
+
+Fix 1: Sample Terrain Height Per Foot in MotionMatcher::ApplyFootIK
+
+Before calling footPlanting.Update, query m_terrainFn at each foot's world (X, Z) position (falling back to m_floorHeight if m_terrainFn is null):
+cpp
+float leftGroundY  = m_terrainFn ? m_terrainFn(leftFootPos.x, leftFootPos.z)  : m_floorHeight;
+float rightGroundY = m_terrainFn ? m_terrainFn(rightFootPos.x, rightFootPos.z) : m_floorHeight;
+Use code with caution.
+Pass leftGroundY and rightGroundY individually into leftFoot.Update(...) and rightFoot.Update(...) instead of a single shared m_floorHeight.
+
+Fix 2: Remove the Double Pelvis Translation & Hardcoded 0.7f Scale
+
+1. In MotionMatcher::ApplyFootIK: Pass modelMatrix (not stabilizedModelMatrix) into SolveLegIK, or remove SetExternalPelvisDrop so only one system moves the hips.
+2. In Animator::CacheLegLengths(): Remove the hardcoded * 0.7f so editor scaling works accurately:cpp
+const float scaleFactor = (ikWorldScale > 0.0f) ? ikWorldScale : 1.0f;
+Use code with caution.
+3. Use frame-rate independent exponential smoothing (1.0f - std::exp(-speed * dt)) instead of speed * dt so slerp and mix stay bounded in [0, 1] regardless of FPS drops.
+
+Addressing Your Physics / Collision Idea
+
+You don't need rigid-body collision between individual foot bones and terrain triangles for foot planting—that usually causes physics explosions and worse jitter. Instead, keep your character capsule colliding with the terrain heightfield/physics body for macro movement (setting the character's root Y to the terrain height at the capsule center), and let per-foot raycasts / m_terrainFn(x, z) handle the local slope and height differences between the left and right feet.
+Would you like to:
+• Inspect AnimatedCharacter.cpp (where SetModelMatrix, Animator::Update, and ApplyFootIK are orchestrated each frame) to verify the exact execution order
+• Check how editor gizmo transforms (position/rotation/scale) update m_modelMatrix and m_terrainFn?
+ui.cpp confirms your exact suspicion—the visual terrain and the physics/IK terrain height are reading from different sources, and you have a Parallax Occlusion Mapping (POM) illusion layer on top of that.
+Here is how your editor's terrain pipeline in ui.cpp connects to the foot-planting bug:
+
+1. The Parallax Occlusion Mapping (POM) Visual Illusion
+
+In RenderWorldSettingsPanel, you have a full PBR Landscape Splat Layers shader with Parallax Occlusion Mapping (ts.parallaxScale) and GPU Tessellation (ts.tessFactorOuter / ts.tessFactorInner):
+• What POM does: POM shifts UV coordinates inside the fragment shader using your height/displacement texture (marble_cliff_01_disp_4k.png) to fake 3D depth on flat triangles.
+• Why wireframe looks right: Wireframe draws the actual geometric mesh vertices (m_heightmap). In solid/lit mode, POM pushes the visual rock/grass surface down into the mesh, making the character's feet appear to float above the displaced pixels even though they are touching the true geometric triangle.
+• Quick Test: In your World Settings → PBR Landscape Splat Layers panel, click the Draft preset (which sets POM Strength = 0.0 and Tessellation = 1.0). If the character's feet suddenly touch the ground cleanly, POM depth offset is the visual culprit.
+
+2. Why m_floorHeight Stays Stale When You Load/Sculpt Terrain
+
+Look at how ui.cpp updates the terrain:
+1. When you click "Load Ground (terrain only)", "Reload Heightmap", or "Sync & Reload Complete Stage", or when you sculpt with the Landscape Brush (ModifyHeightmapRegion), Terrain's heightmap updates.
+2. However, MotionMatcher relies on m_floorHeight (a single float) and m_terrainFn (a heightmap lookup callback) being pushed into it every frame by AnimatedCharacter::update().
+3. Furthermore, in ui.cpp (RenderWorldSettingsPanel → Physics), notice that PhysicsWorld and Terrain are separate: WorldManager::getSurfaceHeightAt(x, z) queries the heightmap directly (which your foliage painter and level importer use to snap trees/props to the ground), whereas MotionMatcher::ApplyFootIK was still using m_floorHeight instead of m_terrainFn(footPos.x, footPos.z).
+
+3. Concrete Fix Checklist (Connecting UI, Terrain, and IK)
+
+1. Per-Foot Height Sampling (MotionMatcher.cpp & FootPlantingSystem.cpp):
+Replace the single m_floorHeight passed to footPlanting.Update with per-foot terrain queries (m_terrainFn(leftFootPos.x, leftFootPos.z) and m_terrainFn(rightFootPos.x, rightFootPos.z)), matching what your Foliage Brush already does via wm.getSurfaceHeightAt(x, z).
+2. Eliminate Double Pelvis Sink (MotionMatcher.cpp):
+In MotionMatcher::ApplyFootIK, pass modelMatrix (not stabilizedModelMatrix) into SolveLegIK so filteredPelvisSink isn't subtracted twice (once in SetExternalPelvisDrop and once in stabilizedModelMatrix).
+3. Remove Hardcoded 0.7f Scale (Animator.cpp):
+In Animator::CacheLegLengths(), change ikWorldScale * 0.7f to ikWorldScale so scaling an entity in the Details panel (Transform → Scale) keeps leg reach math accurate.
+4. Account for POM Offset (Optional Polish):
+If you keep parallaxScale > 0 in the Terrain Splat shader, subtract ts.parallaxScale * 0.5f from the foot IK target height so the feet sink slightly into the POM-displaced surface rather than hovering on top of the un-displaced polygon.
+Would you like to share AnimatedCharacter.cpp (and PlayModeController.cpp) next so we can verify how m_terrainFn, m_modelMatrix, and the character's capsule physics are wired into MotionMatcher each frame?
+AnimatedCharacter.h and PlayModeController.h reveal the exact root causes of all three issues: the floating feet on terrain, the leg stretching, and the jitter.
+Here is what is happening in your execution flow and how to fix each piece cleanly:
+
+1. Why Your Character Floats / Misses Terrain Contact
+
+In AnimatedCharacter::update(), you compute a single height at the character's center (position.x, position.z):
+cpp
+const float floorY = terrain ? terrain(position.x, position.z) : position.y;
+Use code with caution.
+Then, inside driveMotionMatching(dt, floorY) (which runs before animator_->Update(dt)), you pass that single floorY into matcher_->SetFloorHeight(floorY).
+• On a slope or uneven heightmap: Your character's center might be at Y = 5.0m, while the left foot (stepped uphill) is over Y = 5.25m and the right foot (stepped downhill) is over Y = 4.75m.
+• In MotionMatcher::ApplyFootIK(): footPlanting.Update(..., m_floorHeight, ...) locks both feet to m_floorHeight (5.0m) instead of calling m_terrainFn(footPos.x, footPos.z). As a result, the downhill foot floats 25cm in the air and the uphill foot sinks 25cm into the terrain.
+
+Fix 1: Query m_terrainFn per foot in MotionMatcher::ApplyFootIK()
+
+In MotionMatcher.cpp (inside ApplyFootIK), query m_terrainFn at each foot's world (X, Z) coordinate:
+cpp
+const float leftFloorY  = m_terrainFn ? m_terrainFn(leftFootPos.x, leftFootPos.z)   : m_floorHeight;
+const float rightFloorY = m_terrainFn ? m_terrainFn(rightFootPos.x, rightFootPos.z) : m_floorHeight;
+
+footPlanting.leftFoot.Update(leftFootPos, leftFootVel, leftFloorY, config, dt);
+footPlanting.rightFoot.Update(rightFootPos, rightFootVel, rightFloorY, config, dt);
+Use code with caution.
+(Note: leftFoot and rightFoot are currently private in FootPlantingSystem.h—either make them public or overload footPlanting.Update to accept leftFloorY and rightFloorY separately.)
+
+2. Why the Legs Stretch and Jitter (3 Conflicting Mechanisms)
+
+
+A. The Double Pelvis Sink (Primary Stretch Bug)
+
+In MotionMatcher::ApplyFootIK(), you lower the pelvis twice in the same frame:
+1. You call animator->SetExternalPelvisDrop(filteredPelvisSink); (which lowers the Hips bone inside Animator::EvaluateNode).
+2. You also construct stabilizedModelMatrix = glm::translate(modelMatrix, glm::vec3(0.0f, -filteredPelvisSink, 0.0f)) and pass that into SolveLegIK().
+Because SolveLegIK() reads globalBoneMatrices (which already had filteredPelvisSink applied to the Hips on the previous frame) and multiplies by stabilizedModelMatrix (shifting down again), the hip height is double-subtracted. This misaligns the two-bone triangle and forces outAnkleOffsetModel to stretch the leg.
+• Fix: Pass the unmodified modelMatrix into SolveLegIK() instead of stabilizedModelMatrix, and keep animator->SetExternalPelvisDrop(filteredPelvisSink) so only Animator moves the Hips bone.
+
+B. Frame-Rate Dependent dt Multipliers (Jitter / Overshoot)
+
+In MotionMatcher::ApplyFootIK() and Animator::SolveLegIK(), you use unclamped rate * dt inside glm::slerp and glm::mix:
+cpp
+float blendAlpha = glm::clamp(blendTrackingSpeed * dt, 0.0f, 1.0f); // At dt=0.03s, 45*dt = 1.35 -> clamped to 1.0 (snaps!)
+float dampingFactor = 10.0f * lastDeltaTime; // Unclamped! If dt > 0.1s, slerp extrapolates backwards!
+Use code with caution.
+• Fix: Replace linear rate * dt with exponential decay:
+cpp
+float blendAlpha = 1.0f - std::exp(-blendTrackingSpeed * dt);
+Use code with caution.
+
+C. PlayModeController::tickInertialBlender Linear Matrix Blending (Skew / Stretch During Previews)
+
+In PlayModeController.h, when you trigger playPreview(), tickInertialBlender blends glm::mat4 bone matrices linearly:
+cpp
+outMatrices[b] = outMatrices[b] * (1.0f - it->weight) + it->boneSnapshot[b] * it->weight;
+Use code with caution.
+Linearly interpolating 4×4 rotation matrices shrinks the basis vectors during mid-blend (e.g., a 90° rotation blended 50/50 scales the bone length down by \(\cos(45^\circ) \approx 0.707\)), visibly squashing/stretching limbs whenever a preview crossfades. Since Animator::BlendToAt already performs proper TRS (Quaternion slerp) blending internally, you don't need tickInertialBlender doing raw matrix addition on top of it.
+
+3. Editor Gizmo & Scale Sync
+
+In AnimatedCharacter.h:
+• Your modelMatrix() uses scale * visualScale (scale * 0.7f).
+• Because you confirmed removing the hardcoded * 0.7f in Animator::CacheLegLengths() is fine, ikWorldScale (which measures the X-axis length of modelMatrix(), i.e., scale * visualScale) will now match the rendered mesh 1:1—even when you scale or move the character via the editor gizmo (isBeingManipulatedByGizmo).
+
+Summary of Exact Edits to Apply
+
+1. MotionMatcher.cpp (ApplyFootIK): Sample m_terrainFn(x, z) separately for left and right feet instead of passing a single m_floorHeight.
+2. MotionMatcher.cpp (ApplyFootIK): Pass modelMatrix (not stabilizedModelMatrix) to SolveLegIK(), and use 1.0f - std::exp(-blendTrackingSpeed * dt) for blendAlpha.
+3. Animator.cpp (CacheLegLengths & SolveLegIK): Remove the hardcoded * 0.7f in CacheLegLengths(), and change 10.0f * lastDeltaTime in SolveLegIK() to 1.0f - std::exp(-10.0f * lastDeltaTime).
+4. PlayModeController.h: Remove tickInertialBlender (or let Animator::BlendToAt handle the transition via quaternion slerp) so preview transitions don't linearly squash bone matrices.
+Would you like the exact drop-in code blocks for MotionMatcher.cpp and Animator.cpp so you can paste them directly into your files?
+You can achieve this in OpenGL without Vulkan's virtual geometry (Nanite/Mesh Shaders) by combining true CPU/GPU vertex displacement with non-linear height curves (terracing/erosion shaping) and OpenGL 4.x Hardware Tessellation.
+Right now, when you increase heightScale, your terrain multiplies every pixel linearly (y = height * heightScale), which just stretches smooth hills into tall, uniform ramps. Meanwhile, your detailed crags and rocks are faked in the fragment shader via Parallax Occlusion Mapping (POM), so the physical mesh and your m_terrainFn(x, z) physics/IK queries never see them.
+Here is how engines like Unity and Unreal solve this on OpenGL so the actual physical geometry matches the sharp ridges, plateaus, and crevices of your displacement map—and stays 100% synced with your character's feet:
+
+1. Shape the Heightmap Non-Linearly (Stop "Uniform Slopes")
+
+A raw displacement map (marble_cliff_01_disp_4k.png) is a micro-surface texture meant for small bumps. If you stretch it across a huge terrain linearly, you get uniform ramps. Instead, pass your height sample through a shaping curve before building the mesh and returning getSurfaceHeightAt(x, z):
+• Terracing / Stepping (Cliffs & Plateaus): Creates flat walkable ledges with steep vertical drops between them, just like Unity's Terrace brush:cpp
+float shapeTerrainHeight(float rawH, float heightScale, float terraceSteps, float sharpness) {
+    // 1. Contrast curve (sharpens valleys and peaks instead of uniform ramps)
+    float h = std::pow(rawH, sharpness); // e.g., sharpness = 1.6f
+
+    // 2. Optional terracing (creates flat shelves + steep cliff faces)
+    if (terraceSteps > 0.0f) {
+        float stepped = std::floor(h * terraceSteps) / terraceSteps;
+        float frac = (h * terraceSteps) - std::floor(h * terraceSteps);
+        // Smoothstep controls how steep the cliff wall is between ledges
+        float smoothFrac = frac * frac * (3.0f - 2.0f * frac);
+        h = (stepped + smoothFrac / terraceSteps);
+    }
+    return h * heightScale;
+}
+Use code with caution.
+• Domain Warping / Multi-Octave Blending: Combine a low-frequency macro heightmap (for big hills/valleys) with your high-frequency disp map (masked by slope, so crags only appear on steep cliffs while flat ground stays smooth enough for clean foot planting).
+
+2. True Vertex Displacement + Hardware Tessellation (OpenGL 4.x)
+
+You already have tessFactorOuter and tessFactorInner in your TerrainSplatConfig (ui.cpp)! Instead of faking depth with POM in the fragment shader:
+1. Displace Vertices in the Tessellation Evaluation Shader (TES):
+	• Sample your heightmap/displacement texture directly inside the Tessellation Evaluation Shader (texture(uHeightMap, uv).r) and offset gl_Position.y along the vertex normal.
+	• Use distance-based dynamic tessellation in the Tessellation Control Shader (TCS): subdivide triangles heavily within 15m of the camera/character (tessLevel = 16.0 or 32.0) so the physical triangles match every rock crevice of the disp map, and drop to 1.0 in the distance so OpenGL stays fast.
+2. Recalculate Normals in the TES or Fragment Shader:
+	• Because the vertices physically moved, derive the surface normal from central differences of the heightmap (SampleTerrainNormal) rather than flat vertex normals.
+3. Turn Off POM (parallaxScale = 0):
+	• Once the tessellated vertices physically displace to match the disp texture, you no longer have the POM visual-vs-physical mismatch—the rendered pixels and the geometric triangles are identical.
+
+3. Keep Physics & Foot IK 100% Synced (Single Source of Truth)
+
+For your character's feet and rigid bodies to walk up those sculpted ridges without floating or sinking:
+• Run the exact same height function on CPU and GPU: Both your C++ Terrain::getHeightAt(x, z) (which feeds m_terrainFn and PhysicsWorld) and your GLSL Tessellation Evaluation Shader must sample the same heightmap with the same UV tiling (globalTextureScale) and same shaping math (shapeTerrainHeight).
+• Bilinear Interpolation on CPU: Make sure Terrain::getHeightAt(x, z) uses bilinear interpolation between the 4 nearest heightmap pixels (not nearest-neighbor), so the CPU height query forms the exact same smooth slopes as the GPU hardware texture sampler.
+
+Summary of What to Change First
+
+1. Replace nearest-neighbor with bilinear sampling + a power/terrace curve in your CPU heightmap lookup (Terrain::getHeightAt) so heightScale produces varied cliffs, ridges, and flat ground instead of uniform slopes.
+2. Move displacement from POM (fragment shader) to your Tessellation Evaluation Shader (vertex/TES) with camera-distance LOD, so OpenGL physically deforms high-density triangles near the player while keeping distant chunks cheap.
+Would you like to share Terrain.cpp (or TerrainChunk.cpp and your terrain shader) so we can wire the bilinear height shaping into getHeightAt(x, z) and move the displacement into your tessellation shader?
+Your Terrain.cpp and TerrainChunk.cpp reveal the exact geometric bottleneck—your GPU shader already does continuous CDLOD height displacement, but your CPU chunk height grid (m_heights) and heightmap decoder are flattening out the sharp detail.
+Look at three specific things happening in your code right now:
+1. 1-Texel-Per-Meter Mapping (terrain::worldToTexel) + Coarse Chunk Grid:
+In TerrainChunk::generateHeightmap and Terrain::generateChunkData, you sample m_heightmap at step = m_config.chunkSize / m_config.chunkResolution (e.g., 500m / 64 = 7.8 meters per vertex!).
+	• Your Terrain::getHeightAt() queries it->second->getHeightAt(localX, localZ), which bilinearly interpolates that coarse 7.8m m_heights grid, NOT the high-resolution m_heightmap (4096x4096) that the GPU tessellation shader (terrain_splat) is displacing!
+	• Meanwhile, DecodeHeightmapFile() maps [min, max] linearly to [0, heightScale], which turns a displacement map (marble_cliff_01_disp_4k.png) into uniform linear ramps when heightScale increases.
+2. Your GPU Tessellation (GL_PATCHES) vs. CPU Physics Mismatch:
+In Terrain::renderSplat, when terrainSplatTessEnabled() is true, the GPU tessellates the triangles and displaces the new vertices using m_heightTexture (GL_R32F). Because Terrain::getHeightAt reads chunk->getHeightAt() (the un-tessellated m_heights array), your character's feet walk on the coarse 7.8m polygon ramp while the GPU renders the high-res tessellated heightmap!
+
+How to Make the Geometry Match Your Displacement Map (Without Vulkan Virtual Geometry)
+
+Here are the 3 changes to make your OpenGL terrain sculpt sharp cliffs, ridges, and crevices while keeping your character's feet 100% locked to the surface:
+
+1. Shape the Heightmap Non-Linearly in Terrain::DecodeHeightmapFile
+
+In Terrain.cpp inside DecodeHeightmapFile(), replace the linear remap (((v - mn) / span) * heightScale) with a ridged + contrast + terrace curve so increasing heightScale carves sharp crags and flat walkable ledges instead of uniform ramps:
+cpp
+// Remap [min, max] -> [0, 1]
+float norm = (v - mn) / span;
+
+// 1. Ridged/sharp contrast curve (turns smooth ramps into craggy peaks & flat valleys)
+float shaped = std::pow(norm, 1.8f);
+
+// 2. Subtle geological terracing (creates natural flat ledges + steep cliff faces)
+const float steps = 6.0f;
+float stepIdx = std::floor(shaped * steps);
+float frac = (shaped * steps) - stepIdx;
+// Sharpen the transition between ledges (steep cliff wall, flat plateau)
+float ledge = frac * frac * (3.0f - 2.0f * frac);
+shaped = (stepIdx + std::pow(ledge, 1.5f)) / steps;
+
+v = shaped * heightScale;
+Use code with caution.
+Because m_heightTexture is uploaded directly from m_heightmap right after DecodeHeightmapFile, both the GPU tessellation shader and the CPU automatically get this exact sculpted shape.
+
+2. Make Terrain::getHeightAt Sample m_heightmap Directly (Bypass the Coarse m_heights Grid)
+
+In Terrain.cpp, change Terrain::getHeightAt(float worldX, float worldZ) to always bilinearly sample the master m_heightmap instead of the coarse TerrainChunk::m_heights array:
+cpp
+float Terrain::getHeightAt(float worldX, float worldZ) const {
+    if (!m_initialized || m_heightmap.empty()) return 0.0f;
+    return terrain::sampleHeightBilinear(m_heightmap.data(),
+                                         m_config.heightmapSize, worldX, worldZ);
+}
+Use code with caution.
+• Why this fixes foot planting: m_heightmap is the exact R32F data uploaded to m_heightTexture. When terrain_splat tessellates near the camera and samples uHeightMap with GL_LINEAR, terrain::sampleHeightBilinear computes the exact same height on the CPU down to the sub-centimeter—so your character's feet will follow every sculpted ridge and crevice without floating!
+
+3. Use Smart Distance-Adaptive Tessellation in Your Terrain Shader
+
+Since you are on OpenGL 4.x (no Vulkan mesh shaders), keep your chunk VBO resolution modest (chunkResolution = 64), and let your Tessellation Control Shader (TCS) concentrate triangles only around the camera/character:
+• 0m – 25m from camera/character: tessLevel = 32.0 (subdivides each 7.8m quad into ~25cm micro-triangles that match the disp texture's fine rock detail).
+• 25m – 100m: Smoothly drop tessLevel from 32.0 down to 4.0.
+• 100m+: tessLevel = 1.0 (zero tessellation overhead in the distance).
+• Set POM Strength = 0.0 in your Terrain Splat config once tessellation is active—because the actual vertices now displace to match the heightmap, you don't need fake UV parallax anymore.
+Would you like to share shaderSystem/terrain_splat.tesc and terrain_splat.tese (your tessellation shaders) so we can add the distance-adaptive tessellation LOD and verify its UV mapping matches terrain::sampleHeightBilinear?
+Your terrain_splat pipeline is already wired for 4-stage GPU tessellation (VS + TCS + TES + FS)—you only need three targeted adjustments to make the physical geometry carve sharp displacement detail and stay 100% locked to your character's feet.
+
+Why You're Seeing Uniform Slopes & Floating Feet Right Now
+
+1. Default Tessellation Level is Too Low (tessFactorOuter = 4.0): In terrain_splat.h, tessFactorOuter defaults to 4.0. On a 500m / 64 = 7.8m quad, a tessellation factor of 4 leaves triangles nearly 2 meters wide—too coarse to capture disp map crags, forcing you to rely on fragment-shader POM (parallaxScale = 0.04), which creates the visual-vs-physical height gap where feet float.
+2. Coarse Chunk Height Lookup (Terrain::getHeightAt): In Terrain.cpp, getHeightAt() reads the coarse chunk->getHeightAt() grid (7.8m spacing) instead of bilinearly sampling m_heightmap (4096x4096) directly like terrain_splat.vert (texture(uHeightMap, uv).r) and terrain_splat.tese do.
+3. Linear Height Remap (DecodeHeightmapFile): Remapping [min, max] linearly to [0, heightScale] stretches smooth hills into uniform slopes instead of carving ledges, ridges, and flat walkable areas.
+
+Exact Changes to Make the Geometry Match Your disp Map
+
+
+1. Shape the Heightmap Non-Linearly (Terrain.cpp → DecodeHeightmapFile)
+
+Replace the linear remap in Terrain::DecodeHeightmapFile with a ridged/terrace shaping curve so increasing heightScale creates dramatic crags and walkable plateaus instead of uniform slopes:
+cpp
+// Inside Terrain::DecodeHeightmapFile, replacing:
+//   v = ((v - mn) / span) * heightScale;
+float norm = (v - mn) / span;
+
+// 1. Contrast curve: sharpens peaks and widens valley floors
+float shaped = std::pow(norm, 1.75f);
+
+// 2. Geological terracing: creates walkable ledges + steep cliff faces
+const float steps = 6.0f;
+float stepIdx = std::floor(shaped * steps);
+float frac = (shaped * steps) - stepIdx;
+float ledge = frac * frac * (3.0f - 2.0f * frac);
+shaped = (stepIdx + std::pow(ledge, 1.5f)) / steps;
+
+v = shaped * heightScale;
+Use code with caution.
+Because m_heightTexture is uploaded from m_heightmap right after this, both the GPU tessellation shader and the CPU automatically share this exact sculpted geometry.
+
+2. Sync CPU Physics & Foot IK to the Master Heightmap (Terrain.cpp → getHeightAt)
+
+Change Terrain::getHeightAt to bypass the coarse 7.8m chunk vertex cache and sample m_heightmap directly with sampleHeightBilinear—matching sampleHeight(worldXZ) in terrain_splat.vert and terrain_splat.tese 1:1:
+cpp
+float Terrain::getHeightAt(float worldX, float worldZ) const {
+    if (!m_initialized || m_heightmap.empty()) return 0.0f;
+    return terrain::sampleHeightBilinear(m_heightmap.data(),
+                                         m_config.heightmapSize, worldX, worldZ);
+}
+Use code with caution.
+
+3. Boost Near-Camera Tessellation & Disable POM (terrain_splat.h & terrain_splat.tesc)
+
+• In terrain_splat.h:
+	• Increase default tessFactorOuter = 32.0f; and tessFactorInner = 32.0f; (with tessFadeDist = 60.0f;). Within 60m of the camera, 7.8m quads subdivide into ~24cm triangles that physically deform to match your disp texture.
+	• Set default parallaxScale = 0.0f; (and click Draft or set POM Strength = 0.0 in your UI). With 32x tessellation physically displacing vertices, you no longer need fake UV parallax—eliminating the floating-foot illusion completely.
+• In terrain_splat.tesc (line 78):
+Change mix(2.0, uTessFactorOuter, f) to mix(1.0, uTessFactorOuter, f) so distant patches beyond uTessFadeDist drop all the way to 1.0 (zero extra triangles in the distance, keeping OpenGL fast).
+Would you like to share terrain_splat.tese as well to confirm it recalculates vWorldNormal after subdividing and displacing the new vertices (so lighting and shadows match the new geometric ridges)?
+terrain_splat.tese is already properly computing sampleHeight(worldXZ) and vWorldNormal = terrainNormal(worldXZ) per tessellated vertex—there is just one subtle detail to refine in terrainNormal and layout(...) so sharp disp map crevices render crisply without popping.
+
+1. Why terrain_splat.tese Needs Two Tiny Tweaks for Sharp disp Detail
+
+1. Use fractional_even_spacing instead of equal_spacing (line 22):glsl
+layout(triangles, ccw, fractional_even_spacing) in;
+Use code with caution.
+With equal_spacing, as the camera moves and tess crosses integer thresholds (e.g., 32 -> 31 -> 30), newly created vertices snap abruptly onto sharp disp ridges, causing the ground under your character to visibly "boil" or pop. fractional_even_spacing smoothly slides new vertices out from existing edges so sculpted ridges morph seamlessly.
+2. Match terrainNormal Probe Step k to Your Subdivided Triangle Size (line 53):
+Right now const float k = 1.0; samples 1.0 meter left/right/up/down. When you increase tessellation to 32x (~0.24m triangles) to capture sharp disp crevices, a 1.0m stencil averages across 4 triangles and blurs the lighting on sharp rock edges. Lowering k to 0.25 (or 0.5) makes the geometric lighting crisp and aligned with the physical ridges.
+
+2. Complete End-to-End Summary of Your Fixes
+
+You now have the complete picture across animation, UI, and terrain geometry:
+
+Subsystem	File	What to Change	Effect
+Terrain Shape	Terrain.cpp (DecodeHeightmapFile)	Replace linear remap with pow(norm, 1.75f) + smoothstep terracing	Increasing heightScale carves flat walkable plateaus & sharp cliffs instead of uniform slopes
+Terrain Physics/IK Sync	Terrain.cpp (getHeightAt)	Sample m_heightmap directly via terrain::sampleHeightBilinear	Bypasses coarse 7.8m chunk grid so CPU height matches GPU tessellated height 1:1
+Tessellation & POM	terrain_splat.h, .tesc, .tese	Set tessFactorOuter/Inner = 32.0f, parallaxScale = 0.0f, use fractional_even_spacing & k = 0.25	Subdivides near camera into ~24cm triangles matching disp geometry; removes floating POM illusion
+Per-Foot Grounding	MotionMatcher.cpp (ApplyFootIK)	Query m_terrainFn(footX, footZ) per foot instead of flat m_floorHeight	Left and right feet plant independently on slopes and sculpted ledges
+Leg Stretch & Jitter	MotionMatcher.cpp, Animator.cpp, PlayModeController.h	Pass modelMatrix (not stabilizedModelMatrix) to SolveLegIK; remove * 0.7f in CacheLegLengths; use 1 - exp(-rate * dt)	Stops double pelvis drop, aligns editor scaling, and eliminates frame-rate jitter
+
+Would you like to apply these edits now and test them, or inspect how your RigidBody / PhysicsWorld queries Terrain::getHeightAt for props and NPCs?
+Your physics code is well-structured, and Physics.cpp + Floor.h expose the exact three reasons why physics isn't working across your loaded world objects, terrain, and characters:
+
+1. PhysicsWorld Only Collides Against a Flat 200x200 Plane (Floor.h), Ignoring Your Terrain
+
+Look at Physics.cpp lines 881–918 (PhysicsWorld::step) and Floor.h line 9:
+cpp
+glm::vec2 size{100.0f, 100.0f}; // Half extents -> only covers [-100, +100] at flat Y = 0.0!
+Use code with caution.
+• What happens to props/rigid bodies spawned outside [-100, +100]: They fall endlessly into the void because withinBounds returns false!
+• What happens inside [-100, +100] on a heightmap: Rigid bodies fall straight through hills to Y = 0.0 (or float in mid-air over valleys) because PhysicsWorld checks floor.position.y (0.0f) instead of querying Terrain::getHeightAt(x, z).
+
+Fix 1: Give PhysicsWorld a Terrain Height Callback (std::function<float(float, float)>)
+
+Just like MotionMatcher has m_terrainFn, add a heightfield callback to PhysicsWorld (wired by WorldManager to Terrain::getHeightAt(x, z)):
+cpp
+// In Physics.h:
+std::function<float(float, float)> terrainHeightFn;
+Use code with caution.
+In PhysicsWorld::step() (replacing the flat if (floor.enabled) block) and PhysicsWorld::isGrounded():
+cpp
+float groundY = terrainHeightFn ? terrainHeightFn(b.position.x, b.position.z)
+                                : (floor.enabled ? floor.position.y : -1e9f);
+float bottomY = b.position.y - b.scale.y * 0.5f;
+if (bottomY <= groundY) {
+    float penetration = groundY - bottomY;
+    b.position.y += penetration;
+    if (b.velocity.y < 0.0f) {
+        b.velocity.y = (std::abs(b.velocity.y) < 0.05f) ? 0.0f : -b.velocity.y * 0.1f;
+    }
+    b.velocity.x *= (1.0f - 0.8f * subdt);
+    b.velocity.z *= (1.0f - 0.8f * subdt);
+    b.onGround = true;
+}
+Use code with caution.
+Now every dynamic prop, crate, or NPC rigid body anywhere in your world lands on the exact sculpted terrain surface instead of falling through hills or off the 100m edge.
+
+2. Why Loaded World Objects & Props Have No Collision (b.scale vs. b.size & Missing Registration)
+
+Look at three mismatches in Physics.cpp and ui.cpp:
+1. RigidBodyComponent vs. RigidBody Dimension Mismatch:
+In ui.cpp, when you edit a collider in the Details panel, you edit rb->boxSize, rb->sphereRadius, or rb->capsuleHeight. However, every collision shape builder in Physics.cpp (buildOBBFromIndex, buildSphereFromIndex, buildCapsuleFromIndex, rebuildSpatialGrid) reads b.scale (b.scale * 0.5f), ignoring b.size completely! If an entity has Transform.scale = (1,1,1) and boxSize = (4,4,4), its physics collider stays 1x1x1.
+2. World Objects (WorldObjectManager) & Level Importer Props Aren't Added to PhysicsWorld:
+In ui.cpp, when you paint foliage (wom->placeDynamicObjectByString(...)) or import a level (wom->placeObject(...)), WorldObjectManager creates instanced render matrices, but unless WorldObjectManager also calls physicsWorld->addBody(...) with isStatic = true and the mesh's scaled bounding box, resolveCharacterCapsule and PhysicsWorld::step never know those trees, rocks, or buildings exist.
+3. Editor Mode Pauses PhysicsSystem:
+In ui.cpp, PhysicsSystem only steps PhysicsWorld during Play Mode (or when Simulate Physics is checked), and when an entity is spawned via Content Browser (SpawnAssetAtCamera), CreateModel does not attach a RigidBodyComponent by default unless you click Add Rigid Body in Details.
+
+3. Extending resolveCharacterCapsule to NPCs and Other Characters
+
+You mentioned wanting collision between your player character, NPCs, and props:
+• Currently, PhysicsWorld::resolveCharacterCapsule (line 973) has if (!b.isStatic) continue;, so it skips dynamic bodies and NPCs.
+• How to unify them:
+	1. Register each NPC's capsule in PhysicsWorld (with isStatic = false, isModel = true so gravity doesn't double-apply, and colliderType = ColliderType::CAPSULE).
+	2. In resolveCharacterCapsule, remove if (!b.isStatic) continue; (just skip the player's own body index if registered) so the player capsule smoothly slides around both static rocks/trees and other moving NPC capsules!
+
+Summary Checklist to Wire Physics Across the World
+
+1. Add terrainHeightFn to PhysicsWorld and bind it to Terrain::getHeightAt in WorldManager::initialize() so all rigid bodies collide with the infinite sculpted terrain instead of the flat 200x200 Floor.
+2. Sync RigidBody::scale with RigidBodyComponent collider sizes (boxSize, sphereRadius * 2, capsuleRadius * 2) when PhysicsSystem creates/updates bodies in PhysicsWorld.
+3. Register static AABB/OBB bodies in PhysicsWorld inside WorldObjectManager::placeObject / placeDynamicObjectByString (using the model's BoundingBox.Size() * scale) and remove if (!b.isStatic) continue; in resolveCharacterCapsule so the player collides with props and NPCs alike.
+Would you like to inspect PhysicsSystem.cpp or WorldManager.cpp next so we can wire terrainHeightFn and the automatic collider registration for spawned models/props?
+PhysicsSystem.h and WorldObjectManager.cpp explain the exact missing link—PhysicsSystem::syncToEngine() wipes out m_physicsWorld->bodies every single frame, destroying all the static colliders that WorldObjectManager registered!
+Look at what is happening every frame in PhysicsSystem.h (line 64):
+cpp
+void syncToEngine() {
+    if (!m_entityManager || !m_componentManager) return;
+
+    // Clear old bodies
+    m_physicsWorld->bodies.clear();   // <-- WIPES OUT EVERY TREE, ROCK, AND PROP COLLIDER!
+    m_bodyMap.clear();
+Use code with caution.
+Whenever PhysicsSystem::update() runs, it clears m_physicsWorld->bodies and only re-adds ECS entities that have a RigidBodyComponent. Every single static collider that WorldObjectManager::registerStaticCollider added via m_physicsWorld->addBody(body) is deleted on the very next physics step!
+On top of that, there are three other bugs in PhysicsSystem.h and WorldObjectManager.cpp:
+
+1. PhysicsSystem::syncToEngine() Wipes Out WorldObject Colliders & Breaks BodyHandle Indices
+
+• The Bug: m_physicsWorld->bodies.clear() erases all non-ECS bodies (trees, rocks, boulders, level-imported props) and invalidates WorldObjectManager::m_bodyHandles.
+• The Fix:
+Instead of m_physicsWorld->bodies.clear(), track ECS-owned BodyHandles in PhysicsSystem (or only remove/update bodies owned by PhysicsSystem) so static world-object colliders stay alive in m_physicsWorld->bodies permanently!
+	• Even simpler: in PhysicsSystem, keep a std::unordered_map<EntityID, BodyHandle> m_entityHandles; and update existing RigidBody structs in-place (only calling addBody for newly created entities and removeBody when an entity is destroyed).
+
+2. PhysicsSystem Sets engineBody->size Instead of engineBody->scale
+
+Look at PhysicsSystem.h lines 106–124:
+cpp
+engineBody->scale = transform.scale;
+...
+engineBody->size = ecsRb.boxSize; // <-- Physics.cpp NEVER reads engineBody->size!
+Use code with caution.
+• The Bug: In Physics.cpp, buildOBBFromIndex(), buildSphereFromIndex(), buildCapsuleFromIndex(), and rebuildSpatialGrid() all use rb.scale (rb.scale * 0.5f), completely ignoring rb.size.
+• The Fix: Multiply transform.scale by the collider dimensions when writing engineBody->scale:cpp
+switch (ecsRb.colliderType) {
+    case ColliderType::BOX:
+    case ColliderType::MESH:
+        engineBody->colliderType = (ecsRb.colliderType == ColliderType::MESH) ? ::ColliderType::MESH : ::ColliderType::BOX;
+        engineBody->scale = transform.scale * ecsRb.boxSize;
+        break;
+    case ColliderType::SPHERE:
+        engineBody->colliderType = ::ColliderType::SPHERE;
+        engineBody->scale = transform.scale * (ecsRb.sphereRadius * 2.0f);
+        break;
+    case ColliderType::CAPSULE:
+        engineBody->colliderType = ::ColliderType::CAPSULE;
+        engineBody->scale = glm::vec3(
+            transform.scale.x * ecsRb.capsuleRadius * 2.0f,
+            transform.scale.y * ecsRb.capsuleHeight,
+            transform.scale.z * ecsRb.capsuleRadius * 2.0f);
+        break;
+    default: break;
+}
+Use code with caution.
+
+3. PhysicsWorld Needs terrainHeightFn Wired to Terrain::getHeightAt(x, z)
+
+Currently, PhysicsWorld::step() only collides rigid bodies against a flat 200x200 Floor at y = 0.
+• The Fix:
+	1. Add std::function<float(float, float)> terrainHeightFn; to PhysicsWorld (Physics.h).
+	2. In WorldManager::initialize(), set:cpp
+m_physicsWorld->terrainHeightFn = [this](float x, float z) {
+    return getSurfaceHeightAt(x, z);
+};
+Use code with caution.
+	3. In PhysicsWorld::step() and PhysicsWorld::isGrounded(), replace the flat floor.position.y check with float groundY = terrainHeightFn ? terrainHeightFn(b.position.x, b.position.z) : floor.position.y; (with no [-100, +100] XZ bounds limit).
+
+4. Auto-Attach RigidBodyComponent When Spawning Props in the Editor
+
+In ui.cpp (SpawnAssetAtCamera), when you spawn a prop from the Content Browser (EntityManager::CreateModel), it only attaches TransformComponent and ModelComponent.
+• The Fix: In EntityManager::CreateModel (or SpawnAssetAtCamera), automatically attach a RigidBodyComponent (defaulting to RigidBodyType::STATIC, ColliderType::BOX, sized to the model's BoundingBox.Size()), so every prop you drop into the editor immediately blocks the player, NPCs, and falling physics objects.
+
+Complete 4-Step Action Plan
+
+1. PhysicsSystem.h: Stop calling m_physicsWorld->bodies.clear() every frame (keep persistent BodyHandles per EntityID), and assign engineBody->scale = transform.scale * colliderDimensions.
+2. Physics.h & Physics.cpp: Add terrainHeightFn to PhysicsWorld (wired in WorldManager) so dynamic rigid bodies collide with the infinite sculpted heightmap instead of falling through hills or off the 100m flat floor edge.
+3. Physics.cpp (resolveCharacterCapsule): Remove if (!b.isStatic) continue; (and register NPC capsules in PhysicsWorld) so the player collides with props, dynamic rigid bodies, and NPCs alike.
+4. EntityManager.cpp / ui.cpp: Auto-attach a static RigidBodyComponent sized to the model's bounding box when spawning props in the editor.
+Would you like to inspect WorldManager.cpp (where PhysicsWorld, Terrain, and WorldObjectManager are initialized together) so we can verify the exact wiring?
+WorldManager.cpp is crystal clear—it shows that WorldManager already has the exact helper (getSurfaceHeightAt(x, z)) and resolveCharacterCollision(...) needed, and confirms the three specific places where the wiring breaks.
+
+1. Why PhysicsSystem Wipes Out Your WorldManager Colliders
+
+In WorldManager.cpp (lines 176 & 234), WorldObjectManager is given m_physicsWorld.get() and populates m_physicsWorld->bodies with static colliders for every placed rock, tree, and prop.
+• The Breakage: When your ECS PhysicsSystem::update() runs, PhysicsSystem::syncToEngine() (PhysicsSystem.h line 64) executes m_physicsWorld->bodies.clear(), deleting every collider WorldObjectManager added.
+• The Fix: Change PhysicsSystem::syncToEngine() so it never calls m_physicsWorld->bodies.clear(). Instead, store a BodyHandle per EntityID (std::unordered_map<EntityID, BodyHandle> m_entityHandles), update existing RigidBody structs in place via m_physicsWorld->getBody(handle), and only call removeBody for entities whose RigidBodyComponent was removed.
+
+2. Wire WorldManager::getSurfaceHeightAt into PhysicsWorld
+
+In WorldManager::initialize() (WorldManager.cpp line 77), right after creating m_physicsWorld:
+cpp
+m_physicsWorld = std::make_unique<PhysicsWorld>();
+m_physicsWorld->terrainHeightFn = [this](float x, float z) {
+    return getSurfaceHeightAt(x, z);
+};
+Use code with caution.
+And in PhysicsWorld::step() (Physics.cpp), replace the flat if (floor.enabled) block with terrainHeightFn(b.position.x, b.position.z) so dynamic rigid bodies anywhere in the world collide with your sculpted terrain and static rock tops—not just the [-100, +100] flat plane at y = 0.
+(Note: Also make sure EditorApplication passes WorldManager::getInstance().getPhysicsWorld() to ecs::PhysicsSystem::setPhysicsWorld(...) rather than creating a second disconnected PhysicsWorld instance!)
+
+3. Why raycastTerrain in WorldManager.cpp Can Miss Sculpted Ridges
+
+Look at WorldManager::raycastTerrain() (WorldManager.cpp lines 422–433):
+cpp
+const int steps = 64;
+const float step = maxDist / static_cast<float>(steps);
+Use code with caution.
+With maxDist = 2000.0f and steps = 64, each ray-march step is 31.25 meters long! When you paint foliage or sculpt terrain on sharp displacement ridges, a 31.25m step jumps straight through thin ridges and hits the backside of hills.
+• Quick Fix: Use a finer step (step = 0.5f meters, up to maxDist, plus 5 binary-search refinement steps once p.y <= h triggers). That makes viewport sculpting, foliage painting, and object placement snap accurately to the exact sculpted triangle.
+
+Complete Summary of All Fixes Across Your Engine
+
+1. Terrain Geometry & Foot Sync (Terrain.cpp, terrain_splat.h/.tesc/.tese):
+	• Add power + smoothstep terracing in Terrain::DecodeHeightmapFile so heightScale creates crags and flat ledges instead of uniform slopes.
+	• Sample m_heightmap directly via terrain::sampleHeightBilinear in Terrain::getHeightAt (bypassing the coarse 7.8m chunk grid).
+	• Increase near-camera tessellation (32.0f), switch to fractional_even_spacing, lower normal stencil k to 0.25, and set parallaxScale = 0.0f so the rendered mesh and getHeightAt match 1:1.
+2. Per-Foot Grounding & Leg IK (MotionMatcher.cpp, Animator.cpp, PlayModeController.h):
+	• Query m_terrainFn(footX, footZ) separately for left and right feet in MotionMatcher::ApplyFootIK.
+	• Pass modelMatrix (not stabilizedModelMatrix) into SolveLegIK, remove the hardcoded * 0.7f in CacheLegLengths, use 1.0f - std::exp(-rate * dt) for smoothing, and remove linear matrix blending in PlayModeController::tickInertialBlender.
+3. World-Wide Physics & Collisions (PhysicsSystem.h, Physics.h/.cpp, WorldManager.cpp):
+	• Stop PhysicsSystem::syncToEngine() from calling m_physicsWorld->bodies.clear().
+	• Multiply transform.scale by ecsRb collider sizes when setting engineBody->scale.
+	• Bind m_physicsWorld->terrainHeightFn to WorldManager::getSurfaceHeightAt in WorldManager::initialize().
+	• Remove if (!b.isStatic) continue; in PhysicsWorld::resolveCharacterCapsule and register NPC capsules so player, NPCs, props, and terrain all collide properly.
+Would you like to check EditorApplication.cpp (to confirm ecs::PhysicsSystem shares WorldManager::getInstance().getPhysicsWorld() and see how WorldManager::resolveCharacterCollision is called each frame) or start applying these patches?
+EditorApplication.cpp confirms the final two wiring gaps between your ECS world, physics simulation, and characters:
+1. ecs::PhysicsSystem is never registered or ticked in EditorApplication:
+Look at EditorApplication::initialize() and EditorApplication::update(): m_worldManager creates m_physicsWorld, and g_editor.world() holds your ECS entities (spawned cubes, models, NPCs, and geo twins), but g_editor.world().getSystem<ecs::PhysicsSystem>() is never created, wired to m_worldManager.getPhysicsWorld(), or stepped in update()!
+	• That is why adding a RigidBodyComponent to a spawned model in the Details panel does nothing—PhysicsSystem::update(dt) is never called!
+	• Even when PhysicsSystem is called, remember from PhysicsSystem.h line 64 that m_physicsWorld->bodies.clear() would erase WorldObjectManager's static tree/rock colliders unless updated to use persistent BodyHandles.
+2. NPCs (AnimatedCharacterComponent) have no RigidBodyComponent / Capsule in PhysicsWorld:
+In EditorApplication::SynchronizeDigitalTwinTelemetryActors (line 368) and ui.cpp (CreateAnimatedCharacterEntity), spawned NPCs get TransformComponent, ModelComponent, and AnimatedCharacterComponent, but no capsule body in PhysicsWorld. As a result, m_worldManager.resolveCharacterCollision(feet, radius, totalHeight, vel, cc.grounded) in updatePlayMode() (line 695) only tests against WorldObjectManager static rocks/trees and walks straight through NPCs and spawned ECS props.
+
+Exact Wiring Checklist for EditorApplication.cpp
+
+
+1. Register & Wire ecs::PhysicsSystem in EditorApplication::initialize()
+
+Right after m_worldManager.initialize(...) (around line 98):
+cpp
+auto* physSys = g_editor.world().addSystem<ecs::PhysicsSystem>();
+if (physSys) {
+    physSys->setPhysicsWorld(m_worldManager.getPhysicsWorld());
+}
+Use code with caution.
+(And in EditorApplication::pumpStageReload() right after m_worldManager.initializeTerrain(...), re-bind physSys->setPhysicsWorld(m_worldManager.getPhysicsWorld()) if WorldManager::initialize() ever recreates m_physicsWorld.)
+
+2. Step ecs::PhysicsSystem During Play Mode in EditorApplication::update()
+
+Inside EditorApplication::update(float dt) (before m_worldManager.update(...), around line 468):
+cpp
+if (m_isPlaying) {
+    if (auto* physSys = g_editor.world().getSystem<ecs::PhysicsSystem>()) {
+        physSys->syncToEngine(); // pushes ECS RigidBodyComponents into PhysicsWorld
+    }
+}
+Use code with caution.
+And right after m_worldManager.update(...) (which runs m_physicsWorld->step(dt)):
+cpp
+if (m_isPlaying) {
+    if (auto* physSys = g_editor.world().getSystem<ecs::PhysicsSystem>()) {
+        physSys->syncFromEngine(); // pulls simulated positions/rotations back to ECS
+    }
+}
+Use code with caution.
+(Important: Pair this with the PhysicsSystem.h fix so syncToEngine() updates persistent BodyHandles instead of calling m_physicsWorld->bodies.clear()!)
+
+3. Give Spawned NPCs & Props Colliders in PhysicsWorld
+
+• NPCs: When creating an NPC (SynchronizeDigitalTwinTelemetryActors or CreateAnimatedCharacterEntity), also attach a RigidBodyComponent with bodyType = RigidBodyType::KINEMATIC, colliderType = ColliderType::CAPSULE, capsuleRadius = 0.4f * 0.7f, capsuleHeight = 1.8f * 0.7f.
+• Player vs. NPCs & Props (Physics.cpp): In PhysicsWorld::resolveCharacterCapsule, remove if (!b.isStatic) continue; (and skip the player's own body if registered) so your player capsule collides with both static world objects and kinematic NPC capsules / dynamic ECS rigid bodies.
+
+Master Implementation Order
+
+If you want to tackle everything cleanly without regressions, apply the fixes in this order:
+1. Terrain.cpp + terrain_splat.h/.tesc/.tese: Non-linear height shaping, Terrain::getHeightAt direct bilinear sampling, 32x fractional tessellation, and parallaxScale = 0.0f.
+2. MotionMatcher.cpp + Animator.cpp + PlayModeController.h: Per-foot m_terrainFn(x, z), single pelvis drop (remove stabilizedModelMatrix), remove * 0.7f in CacheLegLengths, exponential dt smoothing, and remove linear matrix blending.
+3. Physics.h/.cpp + PhysicsSystem.h + WorldManager.cpp + EditorApplication.cpp: Wire terrainHeightFn, persistent BodyHandles in PhysicsSystem, register PhysicsSystem in EditorApplication, and allow resolveCharacterCapsule to collide with NPCs and ECS props.
+Would you like me to write out the exact copy-paste code diffs for any of these three modules first (e.g., Module 1: Terrain & Tessellation, Module 2: Foot IK & Leg Stretching, or Module 3: Physics & Editor Wiring)?
+

@@ -526,16 +526,13 @@ void HybridAnimGraph::SwitchDatabase(const std::string& databaseName, float blen
 
     // Find the target database
     MotionDatabase* targetDatabase = nullptr;
-    MotionDatabaseSlot* targetSlot = nullptr;
     
     if (databaseName == "Primary") {
         targetDatabase = &primaryDatabase.database;
-        targetSlot = &primaryDatabase;
     } else {
         for (auto& [state, slot] : stateDatabases) {
             if (slot.name == databaseName) {
                 targetDatabase = &slot.database;
-                targetSlot = &slot;
                 break;
             }
         }

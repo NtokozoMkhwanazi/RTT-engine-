@@ -1,6 +1,13 @@
 {
   "world_objects": [
     {
+      "type": "TREE_PINE",
+      "modelPath": "assets/World_objects/pine/pine.obj",
+      "minScale": 0.8,
+      "maxScale": 1.5,
+      "windSway": 0.0
+    },
+    {
       "type": "ROCK_BOULDER",
       "modelPath": "assets/World_objects/Rock0.fbx",
       "minScale": 0.8,
@@ -19,13 +26,6 @@
       "modelPath": "assets/World_objects/Rock0.fbx",
       "minScale": 0.8,
       "maxScale": 1.2,
-      "windSway": 0.0
-    },
-    {
-      "type": "TREE_PINE",
-      "modelPath": "assets/World_objects/pine/pine.obj",
-      "minScale": 0.8,
-      "maxScale": 1.5,
       "windSway": 0.0
     },
     {

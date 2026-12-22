@@ -1,0 +1,3 @@
+• How to implement runtime inertialization blending to catch cases where you must disrupt a clip mid-play?
+• How to optimize FindBestTransitionPoint further using SIMD vectors for the point-cloud window comparisons?
+• How to adjust the weights array in the alignment calculations to favor crucial joint nodes (like the knees and ankles)?

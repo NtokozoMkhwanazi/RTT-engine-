@@ -1,0 +1,177 @@
+Here is your comprehensive, production-ready Profiler Architecture Upgrade Todo List. This guide details how to turn your raw console-logging profiler into a thread-safe, high-performance, real-time Dear ImGui telemetry dashboard.
+------------------------------
+## 🛠️ Phase 1: Structural Thread Safety (Core Engine Protection)
+Because your engine now utilizes a parallel, work-stealing JobSystem, worker threads will simultaneously call PROFILE_CPU_SCOPE. Modifying std::unordered_map concurrently will cause race conditions and memory corruption.
+## [ ] 1. Add Synchronization Mutexes
+Update Profiler in profiler.h to include a dedicated mutex to guard the timing structures.
+
+* Open profiler.h.
+* Include <mutex> at the top of the file.
+* Add std::mutex m_statsMutex; to the private section of the Profiler class.
+
+## [ ] 2. Update ScopedTimer Implementation
+Modify profiler.cpp to lock the mutex during timer instantiation and destruction.
+
+* Add std::lock_guard<std::mutex> lock(p.m_statsMutex); right inside the constructor check if (p.m_enabled).
+* Important: Remove or bypass the p.m_activeStack.push_back() line if it's not thread-local. A shared std::vector inside a global singleton will cause a data race across threads if it isn't completely siloed.
+* Add std::lock_guard<std::mutex> lock(p.m_statsMutex); to the top of the destructor Profiler::ScopedTimer::~ScopedTimer().
+
+------------------------------
+## 🖥️ Phase 2: Building the Dear ImGui Render Panel
+We will create a structured dashboard splitting data into three main categories: Frame Budget tracking, System Timings, and Heap Memory allocation over time.
+## [ ] 3. Implement DrawProfilerUI() inside your UI Layer
+Create or open your editor's UI drawing loop file and add the rendering function. Use the following structured pattern:
+
+#include "imgui.h"#include "profiler.h"
+void DrawProfilerUI() {
+    Profiler& profiler = Profiler::Instance();
+    bool enabled = profiler.isEnabled();
+    
+    if (ImGui::Begin("Engine Profiler Telemetry")) {
+        if (ImGui::Checkbox("Capture Active Diagnostics", &enabled)) {
+            profiler.setEnabled(enabled);
+        }
+        
+        if (enabled) {
+            ImGui::Separator();
+            Profiler::Snapshot snap = profiler.snapshot();
+
+            // ---------------------------------------------------- SECTION 1: FRAME BUDGET
+            ImGui::Text("Frame Performance: %.1f FPS | Current: %.2f ms", snap.fps, snap.frameTimeMs);
+            float fractionOfBudget = static_cast<float>(snap.frameTimeMs / 16.666); // 60 FPS Target
+            
+            // Visual warning colors based on frame health
+            ImVec4 progressColor = ImVec4(0.2f, 0.8f, 0.2f, 1.0f); // Green
+            if (fractionOfBudget > 0.9f) progressColor = ImVec4(1.0f, 0.4f, 0.4f, 1.0f); // Red
+            else if (fractionOfBudget > 0.7f) progressColor = ImVec4(1.0f, 0.7f, 0.2f, 1.0f); // Orange
+
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, progressColor);
+            ImGui::ProgressBar(fractionOfBudget, ImVec2(-1, 0), "Frame Budget Slice (16.6ms)");
+            ImGui::PopStyleColor();
+
+            // ---------------------------------------------------- SECTION 2: CPU WORK-STEAL GRAPH
+            if (ImGui::CollapsingHeader("Parallel System Execution", ImGuiTreeNodeFlags_DefaultOpen)) {
+                static ImGuiTableFlags tableFlags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_Sortable;
+                
+                if (ImGui::BeginTable("CPUSystemsTable", 5, tableFlags)) {
+                    ImGui::TableSetupColumn("System Execution Block", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("Avg (ms)", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+                    ImGui::TableSetupColumn("Last (ms)", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+                    ImGui::TableSetupColumn("Max Peak (ms)", ImGuiTableColumnFlags_WidthFixed, 90.0f);
+                    ImGui::TableSetupColumn("Calls/Frame", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+                    ImGui::TableHeadersRow();
+
+                    for (const auto& [name, stat] : snap.cpuRegions) {
+                        ImGui::TableNextRow();
+                        
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(name.c_str());
+
+                        ImGui::TableSetColumnIndex(1);
+                        if (stat.avgMs > 4.0) ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%.3f ms", stat.avgMs);
+                        else ImGui::Text("%.3f ms", stat.avgMs);
+
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text("%.3f ms", stat.lastMs);
+
+                        ImGui::TableSetColumnIndex(3);
+                        ImGui::Text("%.3f ms", stat.maxMs);
+
+                        ImGui::TableSetColumnIndex(4);
+                        ImGui::Text("%llu", stat.callCount);
+                    }
+                    ImGui::EndTable();
+                }
+            }
+
+            // ---------------------------------------------------- SECTION 3: ROLLING MEMORY CHART
+            if (ImGui::CollapsingHeader("OS Resident Memory Diagnostics", ImGuiTreeNodeFlags_DefaultOpen)) {
+                // Static history buffer to hold the rolling track values
+                static float memoryHistory[120] = { 0 };
+                static int historyOffset = 0;
+
+                // Locate the VmRSS stat from our provider snapshot
+                double currentRssKb = 0.0;
+                for (const auto& [key, stat] : snap.numericStats) {
+                    if (key == "Memory.VmRSS_KB") {
+                        currentRssKb = stat.value;
+                        break;
+                    }
+                }
+
+                // Push new data into our circular plot array buffer
+                memoryHistory[historyOffset] = static_cast<float>(currentRssKb / 1024.0); // Convert KB to MB
+                historyOffset = (historyOffset + 1) % 120;
+
+                // Render the rolling telemetry graph
+                char overlayLabel[64];
+                std::snprintf(overlayLabel, sizeof(overlayLabel), "Current RSS: %.2f MB", currentRssKb / 1024.0);
+                ImGui::PlotLines("##MemoryUsageTrack", memoryHistory, 120, historyOffset, overlayLabel, 0.0f, FLT_MAX, ImVec2(-1, 100));
+            }
+        }
+    }
+    ImGui::End();
+}
+
+------------------------------
+## 🔄 Phase 3: Instrumenting the System Pipeline
+Now that the backend is thread-safe and the frontend is ready, wrap your newly refactored parallel loops to capture data.
+## [ ] 4. Inject Profiling Scopes into your ECS Update Loops
+Navigate to your SystemExecutor::update loop implementation and surround the system execution blocks with your macros:
+
+void SystemExecutor::update(float deltaTime) {
+    // 1. Capture the total cost of managing groups combined
+    PROFILE_CPU_SCOPE("SystemExecutor::TotalUpdate"); 
+
+    for (auto& group : m_groups) {
+        if (group.systems.empty()) continue;
+
+        std::vector<JobSystem::JobHandle> systemHandles;
+        systemHandles.reserve(group.systems.size());
+
+        for (auto* system : group.systems) {
+            if (system->isEnabled()) {
+                // 2. Wrap the individual lambdas running inside the work-stealing job queues
+                auto handle = m_jobSystem.addJob([system, deltaTime]() {
+                    PROFILE_CPU_SCOPE(system->getName()); // Pulls clear string names like "PhysicsSystem"
+                    system->update(deltaTime);
+                });
+                systemHandles.push_back(std::move(handle));
+            }
+        }
+
+        // 3. Keep thread active executing other stolen ready tasks while resolving dependencies
+        for (auto& handle : systemHandles) {
+            handle.wait(); 
+        }
+    }
+}
+
+------------------------------
+## 📈 Phase 4: Long-Term Leak & Allocation Tracking## [ ] 5. Connect Dynamic Allocation Providers
+Since you noticed your engine file includes a DynamicPool, register its usage numbers right into the telemetry window.
+
+* Find the main engine loop initialization phase.
+* Register a provider callback targeting your active component slab memory state:
+
+Profiler::Instance().registerProvider([](Profiler& p) {
+    // Assuming you have access to your world pool instances
+    p.setStat("DynamicPool.AllocatedHandles", static_cast<double>(MyGlobalPool::Instance().getActiveCount()), "active slots");
+});
+
+Sounds like a plan! You have all the structural components ready to tie together now: the lock-free work-stealing deques, the inline starvation-deadlock fix in wait(), and the thread-safe profiling scopes for your ImGui telemetry dashboard.
+Before you jump into your files and start hooking everything up, here are three quick engineering tips to keep in mind while rewriting these blocks:
+
+* Placement New Check: When integrating the object pool into JobSystem, remember that since you are managing raw memory arrays with placement new (&node->job) Job(), you must explicitly invoke the destructor ptr->~Job() when releasing it back to the free-list. This ensures things like std::function and std::vector inside the Job struct cleanly free their internal heap blocks.
+* Remove Shared Vector Operations: Make sure to double-check Profiler::ScopedTimer. If you are profiling inside worker threads, completely comment out or remove the line tracking p.m_activeStack.push_back(). Since that vector isn't thread-local, pushing to it concurrently will trigger crashes even if the rest of your map logic is protected by the mutex.
+* Keep StaticVector Hot: Lean on that StaticVector class you wrote for any high-frequency components (like particle arrays, transforms, or short-lived velocity modifiers). Bypassing the global DynamicPool lock completely preserves your frame pacing when systems scale up to thousands of entities.
+
+Good luck with the implementation! Once you get the systems running smoothly under the new design, let me know if you want to look at:
+
+* Writing a quick unit test / stress test to force work-stealing across your cores.
+* Implementing a lock-free Ring Buffer for asynchronous logging or event dispatching.
+* Designing a custom cache-aligned Component Chunk allocator for your ECS registry.
+
+
+
+

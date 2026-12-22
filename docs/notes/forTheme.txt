@@ -1,0 +1,102 @@
+To style your editor UI elegantly without modifying any of your layout structures, panel sizes, or window mechanics, you need to harness the power of ImGui Style Variables and Colors through a custom theme profile.
+Your codebase handles UI layout cleanly by querying an abstraction class named EditorTheme (e.g., EditorTheme::Get(), EditorTheme::PanelHeader(), EditorTheme::ToU32()). By rewriting or expanding this theme manager, you can establish an authoritative, premium color language across your menu strips, status bars, and inspectors.
+Here is the proposal and direct implementation code to give your editor a high-end, polished style profile.
+------------------------------
+## The Styling Concept
+
+* The Palette: Shift away from harsh contrasts to a cohesive Deep Slate (#0C0D11) backing, Obsidian Mid-Ground panels (#12141C), and a refined, vibrant Muted Amber/Gold or Cyber Cyan accent tone.
+* The Visual Anchors: Utilize crisp vector geometry rules like rounded frames, soft-pill capsules for indicators, and consistent visual separations to clean up row densities.
+
+------------------------------
+## Implementation Code: Custom Style Configuration
+You can place this function inside your theme styling translation units (such as your EditorTheme layout definitions, or run it directly at boot inside EditorApplication::initialize right after initializing the ImGui context):
+
+void ApplyPremiumEditorStyle() {
+    ImGuiStyle& style = ImGui::GetStyle();
+    
+    // --- 1. Global Rounding & Padding Configurations ---
+    // Smooth out square blocks into fluid, modern shapes without shifting layout widths
+    style.WindowRounding    = 4.0f;
+    style.ChildRounding     = 4.0f;
+    style.FrameRounding     = 3.0f;
+    style.PopupRounding     = 4.0f;
+    style.ScrollbarRounding = 12.0f;
+    style.GrabRounding      = 3.0f;
+    style.TabRounding       = 3.0f;
+
+    // Adjust element spacing to prevent overlapping inside 300px panels
+    style.WindowPadding     = ImVec2(0.0f, 0.0f); // Clean edge-to-edge docking alignment
+    style.FramePadding      = ImVec2(6.0f, 4.0f);
+    style.ItemSpacing       = ImVec2(6.0f, 5.0f);
+    style.ItemInnerSpacing  = ImVec2(5.0f, 4.0f);
+    style.TouchExtraPadding = ImVec2(0.0f, 0.0f);
+    
+    // --- 2. Color Palette Definitions (PBR Obsidian Profile) ---
+    ImVec4* colors = style.Colors;
+    
+    // Core Panel Architecture
+    colors[ImGuiCol_WindowBg]             = ImVec4(0.07f, 0.08f, 0.11f, 1.00f); // Deep background base
+    colors[ImGuiCol_ChildBg]              = ImVec4(0.09f, 0.10f, 0.14f, 1.00f); // Interior asset grids
+    colors[ImGuiCol_PopupBg]              = ImVec4(0.11f, 0.12f, 0.17f, 0.98f); // High-contrast contextual dropdowns
+    colors[ImGuiCol_Border]               = ImVec4(0.16f, 0.18f, 0.24f, 1.00f); // Subdued hairlines
+    colors[ImGuiCol_BorderShadow]         = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+    
+    // Typography Headers & Accents
+    colors[ImGuiCol_Text]                 = ImVec4(0.88f, 0.90f, 0.93f, 1.00f); // Crisp primary text
+    colors[ImGuiCol_TextDisabled]         = ImVec4(0.43f, 0.46f, 0.53f, 1.00f); // Low-frequency descriptors
+    
+    // Interactive Fields (Inputs, Combos, Sliders)
+    colors[ImGuiCol_FrameBg]              = ImVec4(0.13f, 0.15f, 0.20f, 1.00f); 
+    colors[ImGuiCol_FrameBgHovered]       = ImVec4(0.18f, 0.20f, 0.27f, 1.00f);
+    colors[ImGuiCol_FrameBgActive]        = ImVec4(0.22f, 0.25f, 0.33f, 1.00f);
+    
+    // Static Headers and Outliner Row Focus
+    colors[ImGuiCol_Header]               = ImVec4(0.16f, 0.22f, 0.33f, 0.70f); // Selected entity background row
+    colors[ImGuiCol_HeaderHovered]        = ImVec4(0.18f, 0.26f, 0.40f, 0.80f); // Row mouse highlight
+    colors[ImGuiCol_HeaderActive]         = ImVec4(0.24f, 0.35f, 0.53f, 1.00f);
+    
+    // Core Action Callouts (The Identity Accent - Amber/Gold Accent)
+    ImVec4 activeAccent                   = ImVec4(0.92f, 0.64f, 0.16f, 1.00f); // Dynamic highlight anchor
+    colors[ImGuiCol_TitleBgActive]        = ImVec4(0.11f, 0.12f, 0.16f, 1.00f); // Top dock strip
+    colors[ImGuiCol_CheckMark]            = activeAccent;                       // Toggles & checkboxes
+    colors[ImGuiCol_SliderGrab]           = ImVec4(0.75f, 0.52f, 0.13f, 1.00f);
+    colors[ImGuiCol_SliderGrabActive]     = activeAccent;
+    colors[ImGuiCol_Button]               = ImVec4(0.15f, 0.18f, 0.25f, 1.00f); // Regular buttons
+    colors[ImGuiCol_ButtonHovered]        = ImVec4(0.20f, 0.24f, 0.33f, 1.00f); 
+    colors[ImGuiCol_ButtonActive]         = activeAccent;
+
+    // Viewport Tab Bars
+    colors[ImGuiCol_Tab]                  = ImVec4(0.11f, 0.13f, 0.18f, 1.00f);
+    colors[ImGuiCol_TabHovered]           = ImVec4(0.18f, 0.22f, 0.31f, 1.00f);
+    colors[ImGuiCol_TabActive]            = ImVec4(0.15f, 0.19f, 0.27f, 1.00f);
+    colors[ImGuiCol_TabUnfocused]         = ImVec4(0.09f, 0.10f, 0.14f, 1.00f);
+    colors[ImGuiCol_TabUnfocusedActive]  = ImVec4(0.12f, 0.14f, 0.20f, 1.00f);
+
+    // Operational Progress Bars & Scroll Gizmos
+    colors[ImGuiCol_ScrollbarBg]          = ImVec4(0.07f, 0.08f, 0.11f, 1.00f);
+    colors[ImGuiCol_ScrollbarGrab]         = ImVec4(0.20f, 0.23f, 0.31f, 1.00f);
+    colors[ImGuiCol_ScrollbarGrabHovered]  = ImVec4(0.27f, 0.31f, 0.41f, 1.00f);
+    colors[ImGuiCol_ScrollbarGrabActive]   = activeAccent;
+    colors[ImGuiCol_ResizeGrip]           = ImVec4(0.00f, 0.00f, 0.00f, 0.00f); // Keep splitters clean
+    colors[ImGuiCol_ResizeGripHovered]    = activeAccent;
+    colors[ImGuiCol_ResizeGripActive]     = activeAccent;
+    colors[ImGuiCol_PlotLines]            = activeAccent;                       // Profiler lines
+    colors[ImGuiCol_PlotLinesHovered]     = ImVec4(1.00f, 0.43f, 0.35f, 1.00f);
+}
+
+------------------------------
+## Leveraging Vector Elements for the Canvas
+Your RenderViewport function explicitly uses custom ImDrawList primitives to overlay buttons, capsule badges, and text directly onto the viewport FBO canvas texture. To ensure these elements harmonize with the theme updates, apply the following styling techniques:
+
+   1. The Capsule Pill Badges: Keep utilizing the rounding factor (pillRound = 12.0f) that you established for your top-right FPS layout. This gives diagnostic metrics a polished, console-like design.
+   2. Subtle Outliner Notches: In your RenderOutlinerPanel, the single vertical highlight line drawn next to selected entries creates an excellent visual anchor without introducing heavy panel noise:
+   
+   // This structural element in your code looks great:
+   dl->AddRectFilled(ImVec2(rowMin.x + 2.0f, rowMin.y + 3.0f), 
+                     ImVec2(rowMin.x + 4.0f, rowMax.y - 3.0f), 
+                     EditorTheme::ToU32(theme.accent), 1.0f);
+   
+   
+Would you like to build an automatic layout font scaling routine next to let your custom fonts seamlessly follow changes from the UI Scale zoom slider? Let me know if you would also like assistance creating a Dark/Light toggle map interface inside your EditorTheme definitions.
+
+

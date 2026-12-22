@@ -92,6 +92,11 @@ public:
     glm::vec3   m_screenSpaceSmoothedPivot{0.0f};
     bool        m_pivotInitialized = false;
 
+    // Smoothed velocity look-ahead offset (was a function-local static shared
+    // by every camera instance: two cameras at once fought over the same
+    // filter state). Per-instance now.
+    glm::vec3   m_smoothedVelocityOffset{0.0f};
+
     // Optional terrain-height callback. When set, the camera is clamped so it
     // never sinks below the floor (Unreal-style ground clamp).
     std::function<float(float, float)> groundHeightFn;
@@ -125,15 +130,7 @@ public:
         output.isColliding = false;
         output.roll = 0.0f;
     }
-    
-    /**
-     * Update camera with state-aware follow
-     * 
-     * @param dt Delta time
-     * @param input Character state input
-     * @param aspectRatio Aspect ratio for projection matrix
-     */
-    void update(float dt, const CameraInput& input, float aspectRatio = 16.0f/9.0f) {
+       void update(float dt, const CameraInput& input, float aspectRatio = 16.0f/9.0f) {
         if (dt <= 0.0f) { updateOutput(aspectRatio); return; }
 
         previousState = currentState;
@@ -149,14 +146,7 @@ public:
             1.0f - std::exp(-config.smoothTransitionRate * dt)
         );
 
-    // forCam.txt §3A-B + GTA-style selection framing: one-shot EaseInOut glide
-    // to frame a newlyselected entity/prop (triggered on viewport click OR
-    // outliner row selection — whichever source wins that frame). Bypass the
-    // continuous follow math while gliding so the frame settles to a clean pose;
-    // resume follow (updatePivot etc.) once it completes. selection is driven
-    // (bot-follow / prop frame) by the caller via FocusOnEntity; idle follow is
-    // untouched when not gliding.
-    if (m_isGliding) {
+        if (m_isGliding) {
             m_glideTimer += dt;
             float t = glm::clamp(m_glideTimer / config.focusGlideDuration, 0.0f, 1.0f);
             float s = t * t * (3.0f - 2.0f * t);       // smoothstep EaseInOut
@@ -165,100 +155,91 @@ public:
             target   = pivot;
             if (t >= 1.0f) {
                 m_isGliding = false;
-                // One-shot glide completed — hand the target identity back to the
-                // caller so it may re-trigger a fresh glide next frame if the
-                // artist changed selection while the glide was in flight.
                 targetIsSet = false;
             }
+            // Glide bypasses the turn step below, so keep the yaw delta tracker
+            // in sync; otherwise the first frame after the glide would see a
+            // large spurious delta and swing the camera around the pivot.
+            m_prevYaw = yaw;
             updateFOV(input, dt);
             updateOutput(aspectRatio);
             return;
-        }
-
-        // Always keep the camera BEHIND the focus target: when enabled, ease yaw
-        // toward the target's heading so the camera orbits around to its back
-        // the moment it turns. Without this the camera stays fixed in world
-        // space and ends up in front of the target when it walks toward or past
-        // the camera.
-        //
-        // Only auto-orient when the focus target is animated/playable
-        // (targetIsAnimated). Unlike the move-magnitude dead-zone in forCam.txt
-        // §4 (which prevented in-place turn snaps), the editor's play camera
-        // always orients behind the bot so the default slider yaw (-90, side)
-        // does not leave the view stuck at the character's side on first select.
+        }// --- STEP 1: HANDLE CHARACTER AUTO-ORIENTATION FIRST ---
+        // This ensures the camera yaw aligns correctly with the moving player before we calculate deltas
+        // The camera automatically orbits to stay behind the character when they turn.
         if (config.orientToCharacterForward && input.targetIsAnimated) {
-            // forcam.txt §2 "Linear-Space Euler Snapping and Pole Flips": the
-            // original eased yaw via atan2 + two manual 360-wrap loops, which is
-            // brittle at the +/-180 seam and composes poorly with pitch. Blend a
-            // quaternion heading instead: glm::slerp takes the shortest arc
-            // natively (no wrap bookkeeping) and, being quaternionic, never
-            // gimbal-locks the yaw/pitch composition even at steep pitches.
             const glm::vec2 fwd2(input.characterForward.x, input.characterForward.z);
             if (glm::length(fwd2) > 0.001f) {
-                const float targetYaw = std::atan2(fwd2.x, fwd2.y);  // radians: glm::angleAxis takes radians; atan2 returns radians (do NOT wrap in glm::radians)
+                // yaw is the VIEW direction (dir = (sin yaw, cos yaw)); the
+                // camera sits at pivot - dir*distance, so aiming the view
+                // along the character's forward puts the camera behind it.
+                const float targetYaw = std::atan2(fwd2.x, fwd2.y);
                 const glm::quat targetQ = glm::angleAxis(targetYaw, glm::vec3(0.0f, 1.0f, 0.0f));
                 const glm::quat currentQ = glm::angleAxis(glm::radians(yaw), glm::vec3(0.0f, 1.0f, 0.0f));
                 const float t = std::min(1.0f, 1.0f - std::exp(-config.orientSmoothRate * dt));
                 const glm::quat blended = glm::slerp(currentQ, targetQ, t);
-                // Extract the blended Y-rotation back to scalar yaw. Because the
-                // inputs are pure-Y rotations, slerp stays in the (w,y) plane, so
-                // yaw = 2*atan2(y, w) is exact and gimbal-free -- no pitch is
-                // involved, so the vertical pole cannot enter the blend.
+                
                 yaw = glm::degrees(2.0f * std::atan2(blended.y, blended.w));
-                if (yaw > 180.0f) yaw -= 360.0f;        // normalize to [-180, 180]
+                if (yaw > 180.0f) yaw -= 360.0f;      
                 else if (yaw < -180.0f) yaw += 360.0f;
             }
         }
 
-        // forcam.txt §2 pole guard: enforce pitch limits every frame so the orbit
-        // direction never approaches the +/-90 deg gimbal region. The config
-        // limits are the intended bounds; this is the enforcement the original
-        // lacked (pitch was clamped nowhere, so extreme manual input could sail
-        // the orbit vector through the singular pole).
         if (pitch > config.maxPitch) pitch = config.maxPitch;
         if (pitch < config.minPitch) pitch = config.minPitch;
 
-        // forCam.txt §4 Camera Banking: roll the viewport proportional to the
-        // turn rate (deg/s). yawDelta is the per-frame heading change; at
-        // idle / steady follow it is 0 -> rollTarget 0 -> roll decays to 0,
-        // so straight tracking is perfectly level (and existing tests, which
-        // never assert roll, are unaffected). Clamping to [-180,180] keeps the
-        // delta correct across the +-180 seam so banking never over/undershoots.
-        {
-            float yawDelta = yaw - m_prevYaw;
-            while (yawDelta > 180.0f)   yawDelta -= 360.0f;
-            while (yawDelta < -180.0f)  yawDelta += 360.0f;
-            m_prevYaw = yaw;
-            // STABILITY: dividing by the raw frame time made short frames
-            // explode the turn rate (a 1e-4 s frame turned a 0.01 deg nudge into
-            // 100 deg/s and slammed roll to maxBankRoll), so a camera with any
-            // per-frame yaw noise vibrated. Floor the divisor at 240 Hz and drop
-            // sub-0.02 deg deltas entirely: quantisation-level yaw wobble in a
-            // steady slew can no longer shake the viewport, while real turns
-            // (many degrees per frame) are unaffected.
-            const float bankDt = std::max(dt, 1.0f / 240.0f);
-            const float turnRate = (std::abs(yawDelta) < 0.02f) ? 0.0f : (yawDelta / bankDt);   // deg/s
-            const float rollTarget = glm::clamp(turnRate * config.bankScale,
-                                                -config.maxBankRoll, config.maxBankRoll);
-            const float r = 1.0f - std::exp(-config.bankDamping * dt);
-            roll = glm::mix(roll, rollTarget, r);
-        }
+        // --- STEP 2: CALCULATE TRUE YAW DELTA FOR BANKING ROLL ---
+        // Now that yaw is finalized for this frame, compute the proper delta cleanly
+        float currentFrameYaw = yaw;
+        float yawDelta = currentFrameYaw - m_prevYaw;
+        while (yawDelta > 180.0f)   yawDelta -= 360.0f;
+        while (yawDelta < -180.0f)  yawDelta += 360.0f;
+        m_prevYaw = currentFrameYaw;
 
-        // Pivot (look-at) target. Lead the bot by a velocity-biased look-ahead
-        // (forCam.txt §4 "velocity-biased tracking") so the camera frames
-        // slightly ahead of the hip position on a moving bot. The look-at
-        // target is anchor + pivotHeight (matches updatePivot's targetPivot).
-        const glm::vec3 anchor = input.characterPosition
-                               + input.characterVelocity * config.positionLookAhead;
+        const float bankDt = std::max(dt, 1.0f / 240.0f);
+        const float turnRate = (std::abs(yawDelta) < 0.02f) ? 0.0f : (yawDelta / bankDt);   // deg/s
+        const float rollTarget = glm::clamp(turnRate * config.bankScale,
+                                            -config.maxBankRoll, config.maxBankRoll);
+        const float r = 1.0f - std::exp(-config.bankDamping * dt);
+        roll = glm::mix(roll, rollTarget, r);
+
+        // --- STEP 3: SMOOTH THE VELOCITY LOOK-AHEAD TO ELIMINATE WASD SHAKING ---
+        glm::vec3 targetVelocityOffset = input.characterVelocity * config.positionLookAhead;
+        m_smoothedVelocityOffset = glm::mix(m_smoothedVelocityOffset, targetVelocityOffset, 1.0f - std::exp(-8.0f * dt));
+
+        const glm::vec3 anchor = input.characterPosition + m_smoothedVelocityOffset;
         const glm::vec3 lookAtTarget = anchor + glm::vec3(0.0f, config.pivotHeight, 0.0f);
+        
         if (config.enableScreenDeadZone) {
-            // forCam.txt §1 Pillar 1: hold the frame while the anchor projects
-            // inside the inner screen box, only chasing on boundary breach.
             const glm::mat4 viewProj = getProjectionMatrix(aspectRatio) * getViewMatrix();
             updateScreenSpaceSlackPivot(dt, lookAtTarget, viewProj, aspectRatio);
             pivot = m_screenSpaceSmoothedPivot;
         } else {
             updatePivot(dt, anchor);
+        }
+
+        // --- STEP 3.5: PIVOT THE LIVE CAMERA ABOUT ITS LOOK-AT POINT ---
+        // `yaw` defines the view direction, so the camera's world position must
+        // rotate with it. Leaning on the position lerp below to chase the new
+        // ideal position is what made sharp turns read as a sideways sweep at an
+        // angle (a chord through the scene rather than a turn) and let the eye
+        // dip under the heightfield before the ground clamp caught it. Rotating
+        // the existing pivot->camera offset by this frame's yaw delta keeps the
+        // camera on its orbit ring at a constant radius and height, so a turn
+        // reads exactly like turning your head/eyes in place. Radial distance
+        // and pitch corrections are still handled by the eased mix underneath.
+        {
+            float rotDelta = yawDelta;
+            // A huge frame delta is a discontinuity (focus teleport / first
+            // frame seeding), not a turn: let the eased follow absorb it.
+            if (std::abs(rotDelta) < 90.0f) {
+                const float a = glm::radians(rotDelta);
+                const float c = std::cos(a), s = std::sin(a);
+                const glm::vec3 offset = position - pivot;
+                position = pivot + glm::vec3(offset.x * c + offset.z * s,
+                                             offset.y,
+                                            -offset.x * s + offset.z * c);
+            }
         }
 
         // Calculate ideal camera position
@@ -269,68 +250,35 @@ public:
             idealPosition = handleCollision(input.characterPosition, idealPosition, dt);
         }
 
-        // Smooth camera follow (state-aware, frame-rate independent exponential).
-        // forcam.txt §3 position-lag coupling: as ground speed rises (lens open)
-        // the follow rate scales down so the camera trails the target more
-        // (increased position lag) to amplify the sensation of motion. Driven
-        // from the LIVE speed (not the eased FOV) so the lag engages in the same
-        // frame; idle (speed == 0) is unchanged, preserving frame-rate
-        // independence.
-        const float horizSpeed = glm::length(glm::vec3(input.characterVelocity.x,
-                                                       0.0f,
-                                                       input.characterVelocity.z));
+        // Smooth camera follow tracking
+        const float horizSpeed = glm::length(glm::vec3(input.characterVelocity.x, 0.0f, input.characterVelocity.z));
         const float lagScale = 1.0f - lensOpenFactor(horizSpeed) * config.positionLagScale;
         const float alpha = 1.0f - std::exp(-currentFollowSmooth * lagScale * dt);
         position = glm::mix(position, idealPosition, alpha);
         target = pivot;
 
-        // AAA Ground Clamp Fix (forcam.txt §1 "Hard-Floor Ground Shudder"):
-        // clamp the FINAL smoothed position AFTER the exponential blend, not
-        // the pre-smooth ideal target. Clamping idealPosition.y before smoothing
-        // drags the blended trajectory onto a floor profile that drops instantly
-        // when the character crests a cliff or descends stairs (the ideal target
-        // snaps to the new floor while the physical camera lags behind), which
-        // produces a mechanical pop. Clamping the resolved position instead
-        // leaves the smoothing integral intact and only arrests the camera at the
-        // terrain boundary once it has actually arrived there.
+        // Ground Clamping and Safety bands
         if (groundHeightFn) {
             const float minY = groundHeightFn(position.x, position.z) + config.groundClearance;
             if (position.y < minY) position.y = minY;
         }
 
-        // Vertical keep-off clamps (GTA-style framing safety): keep the camera
-        // out of the skybox ceiling AND under big props / pits, even when
-        // auto-orbit or manual drag would otherwise drive it there. Ground
-        // clamp is terrain only; this is a hard world-space band so a bot that
-        // walks up a hill cannot end up inside the skybox.
         {
             const float floorY = (groundHeightFn ? groundHeightFn(position.x, position.z) + config.groundClearance : -1e9f);
             if (position.y < floorY) position.y = floorY;
             if (position.y < config.minHeight) position.y = config.minHeight;
-            // FIX: the ceiling is a band ABOVE THE FLOOR, not an absolute world
-            // Y. config.maxHeight (40 m) was written for a floor near y=0, but
-            // this engine's heightmap puts the terrain at y≈100 — the absolute
-            // clamp then pinned the follow camera 60+ m UNDER the ground, so the
-            // viewport looked up at the scene from below, far from every object.
-            // With groundHeightFn the band rides with the terrain, which keeps
-            // its original meaning (stay below the skybox) at any altitude; on a
-            // floor at y=0 the bound is unchanged (== config.maxHeight).
+            
             const float ceilY = groundHeightFn
                 ? (groundHeightFn(position.x, position.z) + config.maxHeight)
                 : config.maxHeight;
             if (position.y > ceilY) position.y = ceilY;
         }
 
-        // Dynamic FOV Expansion (forcam.txt §3 "Lack of Lens Profile FOV
-        // Expansion"): widen the lens as ground speed rises from idle to
-        // sprint. Horizontal speed only: vertical velocity (falls/jumps) must
-        // not widen the lens; open and close rates differ so the lens settles
-        // crisply after a burst.
         updateFOV(input, dt);
-
-        // Update output
         updateOutput(aspectRatio);
     }
+
+
     
     /**
      * Get view matrix
@@ -680,6 +628,10 @@ private:
                               1.0f - std::exp(-rate * dt));
     }
 
+    // CameraController drives this camera's pose in Cinematic mode and
+    // refreshes its output directly.
+    friend class CameraController;
+
     /**
      * Update output structure
      */
@@ -735,19 +687,28 @@ public:
         currentMode = mode;
         
         switch (mode) {
+            case CameraMode::THIRD_PERSON:
+                // Reset to behind-the-character position
+                camera->yaw = 180.0f;   // Behind the character
+                camera->pitch = 0.0f;    // Level pitch
+                configureThirdPerson();
+                break;
             case CameraMode::FIRST_PERSON:
                 configureFirstPerson();
+                camera->yaw = 0.0f;
+                camera->pitch = 0.0f;
                 break;
             case CameraMode::ORBIT:
                 configureOrbit();
+                camera->yaw = 0.0f;
+                camera->pitch = 0.0f;
                 break;
             case CameraMode::CINEMATIC:
                 cinematicTime = 0.0f;       // Reset timeline on state entry
                 cinematicOrbitAngle = 0.0;   // Restart orbit at 0 degrees
                 configureCinematic();
-                break;
-            default:
-                configureThirdPerson();
+                camera->yaw = 0.0f;
+                camera->pitch = 0.0f;
                 break;
         }
     }
@@ -803,12 +764,16 @@ public:
                 glm::vec3 lookAtTarget = input.characterPosition + glm::vec3(0.0f, camera->config.pivotHeight, 0.0f);
                 glm::vec3 nextOrbitPos = lookAtTarget + Cinematic::OrbitPosition(cinematicOrbitAngle, camera->config.distance, liveHeight);
 
-                camera->m_glideStartPos = camera->position;
-                camera->m_glideStartPivot = camera->pivot;
-                camera->m_glideEndPos = nextOrbitPos;
-                camera->m_glideEndPivot = lookAtTarget;
-                camera->m_glideTimer = 0.0f;
-                camera->m_isGliding = true;
+                // Ease onto the moving orbit point each frame. Previously this
+                // branch re-armed a focus glide every frame and never advanced
+                // it, so the cinematic camera froze on its entry pose.
+                const float blend = 1.0f - std::exp(-camera->config.smoothTransitionRate * dt);
+                camera->position = glm::mix(camera->position, nextOrbitPos, blend);
+                camera->pivot = lookAtTarget;
+                camera->target = lookAtTarget;
+                camera->m_prevYaw = camera->yaw;
+                camera->currentFOV = camera->config.fov;
+                camera->updateOutput(aspectRatio);
                 break;
             }
             default:

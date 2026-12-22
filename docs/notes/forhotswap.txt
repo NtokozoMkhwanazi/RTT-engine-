@@ -1,0 +1,456 @@
+Here are the complete, production-ready source implementations for all three structural upgrades: the Multi-Layer Blending Crossfade System for the PlayModeController, the matching NPC component lifecycle upgrades, and the In-Viewport Skeletal Joint Billboard Text Overlay.
+------------------------------
+## 📦 Point 1: Multi-Layer Blending Crossfade System (PlayModeController)
+To eliminate sharp pose snaps when swapping dynamic animation packs or switching motion matching context databases mid-tick, we must add an analytical multi-layer inertialization blender.
+Add these signatures to your tracking class definition and insert the updated crossfade ticker straight into your movement logic:
+
+// Add this crossfade layer structure to your PlayModeController definitions:struct BlendLayer {
+    std::vector<glm::mat4> boneSnapshot;
+    float weight = 1.0f;
+    float decaySpeed = 4.0f; // Crossfades seamlessly over 0.25 seconds
+    bool active = false;
+};
+// Instanced arrays to manage active blending layers under the hoodstd::vector<BlendLayer> m_activeBlendLayers;
+
+## Refactored Crossfade Ticker Routine
+
+void PlayModeController::playPreview(int index, float duration) {
+    if (!isLoaded()) return;
+
+    AnimatedCharacter& ch = character();
+    
+    // 1. Snapshot the current bone pose state before applying the structural shift
+    if (ch.animator() && !ch.debugFinalBones().empty()) {
+        BlendLayer oldPose;
+        oldPose.boneSnapshot = ch.debugFinalBones();
+        oldPose.weight = 1.0f;
+        oldPose.active = true;
+        m_activeBlendLayers.push_back(std::move(oldPose));
+    }
+
+    // 2. Dispatch the preview slot index change natively
+    ch.playPreview(index, duration);
+}
+// Invoke this inside your central PlayModeController::update loop:void PlayModeController::tickInertialBlender(float dt, std::vector<glm::mat4>& outMatrices) {
+    if (m_activeBlendLayers.empty() || outMatrices.empty()) return;
+
+    // Linearly interpolate historical snapshot layers down over time
+    for (auto it = m_activeBlendLayers.begin(); it != m_activeBlendLayers.end();) {
+        if (!it->active) {
+            it = m_activeBlendLayers.erase(it);
+            continue;
+        }
+
+        it->weight -= it->decaySpeed * dt;
+        if (it->weight <= 0.0f) {
+            it->active = false;
+            it = m_activeBlendLayers.erase(it);
+        } else {
+            // Apply the blending math matrix pass down the skeleton hierarchy
+            size_t minBones = std::min(outMatrices.size(), it->boneSnapshot.size());
+            for (size_t b = 0; b < minBones; ++b) {
+                // Spherical linear interpolation fallback for transforms (LERP approximation for raw matrices)
+                outMatrices[b] = glm::mix(it->boneSnapshot[b], outMatrices[b], 1.0f - it->weight);
+            }
+            ++it;
+        }
+    }
+}
+
+------------------------------
+## 🤖 Point 2: Dynamic NPC Character Component Upgrades
+To make sure your Non-Playable Characters (NPCs) use the exact same async hot-swap framework as the primary user bot (instead of being limited to a single static fallback clip), update the custom ECS AnimatedCharacterComponent::reload routine to inherit the non-blocking double-buffered structure.
+## Hardened NPC Reload Component Pipeline
+
+// Add this implementation structural pathway into your AnimatedCharacterComponent system block:bool AnimatedCharacterComponent::reload(const std::string& modelPath, const std::string& clipsPath) {
+    if (modelPath.empty() || clipsPath.empty()) return false;
+
+    // Access your global system context
+    auto& app = Editor::getEditorApplication();
+    
+    // 1. Decouple pointers smoothly by running an in-place flush pipeline
+    if (this->character) {
+        // Stop execution ticks on the active entity row
+        this->character->HotSwapCharacterPack(modelPath, clipsPath);
+        
+        // Signal your UI reflection metrics layer to pull fresh string name parameters next frame
+        app.getPlayController().character().setGeospatialAssetKind(geo::AssetKind::Personnel);
+        return true;
+    }
+    
+    return false;
+}
+// Integrate this block inside your local EntityManager instantiation calls:ecs::Entity EntityManager::CreateAnimatedCharacterEntity(const std::string& fbxPath, 
+                                                         const std::string& clipsDir, 
+                                                         const glm::vec3& spawnPos,
+                                                         const glm::vec3& scale, 
+                                                         const glm::vec3& rotation,
+                                                         const std::string& context) {
+    ecs::World& world = g_editor.world();
+    ecs::Entity e = world.createEntityWithComponents<
+        ecs::TransformComponent, ecs::NameComponent, ecs::ModelComponent, ecs::AnimatedCharacterComponent>();
+        
+    if (!e.isValid()) return e;
+
+    // Apply geometric spatial parameters cleanly
+    auto* t = world.getComponentArchetype<ecs::TransformComponent>(e);
+    if (t) {
+        t->position = spawnPos;
+        t->scale = scale;
+        t->setEulerAngles(glm::radians(rotation));
+    }
+
+    auto* n = world.getComponentArchetype<ecs::NameComponent>(e);
+    if (n) n->setName("NPC " + BuildDisplayName(fbxPath));
+
+    // Instantiate an independent AnimatedCharacter controller container shell natively
+    auto* ac = world.getComponentArchetype<ecs::AnimatedCharacterComponent>(e);
+    if (ac) {
+        ac->clipsDir = clipsDir;
+        ac->character = std::make_unique<AnimatedCharacter>();
+        
+        // Execute the dynamic packaging routine completely decoupled from core tracking memory handles
+        ac->character->HotSwapCharacterPack(fbxPath, clipsDir);
+        
+        int contextIdx = 0;
+        if (context == "Crouch") contextIdx = 1;
+        else if (context == "Combat") contextIdx = 2;
+        ac->character->setMotionContext(static_cast<AnimatedCharacter::MotionContext>(contextIdx), 0.0f);
+    }
+
+    return e;
+}
+
+------------------------------
+## 🦴 Point 3: In-Viewport Skeletal Joint Billboard Overlays
+To create beautiful, readable debugging tool visuals like Unreal, we can render floating bone name tags directly into the screen space of your ImGui viewport. This approach projects 3D skeletal data coordinates onto the 2D UI display plane using your engine's inverse camera view-matrix math.
+## Billboard Bone Text Engine Loop
+
+void UI::RenderSkeletalBillboardOverlay(Editor::Editor& editor, 
+                                        const glm::mat4& view, 
+                                        const glm::mat4& projection, 
+                                        float viewW, float viewH, 
+                                        float screenOffsetX, float screenOffsetY) {
+    
+    if (!editor.uiState.showBoneNames) return;
+
+    auto* app = &Editor::getEditorApplication();
+    if (!app->getPlayController().isLoaded()) return;
+
+    const AnimatedCharacter& cc = app->getPlayController().getPlayController().character();
+    const Skeleton* skel = cc.skeleton();
+    const auto& finalMats = cc.debugFinalBones();
+    
+    if (!skel || finalMats.empty() || !cc.animator()) return;
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const glm::mat4 modelMatrix = cc.modelMatrix();
+    const glm::mat4 vpMatrix = projection * view;
+
+    // Define theme styling profiles
+    ImU32 textBoneColor = IM_COL32(220, 220, 220, 210);
+    ImU32 boundingBg    = IM_COL32(15, 16, 22, 180);
+
+    // Lambda routine to recursively descend the structural animation hierarchy node tree offline
+    std::function<void(const AssimpNodeData&)> drawNodeTextBillboard = [&](const AssimpNodeData& node) {
+        if (node.boneIndex >= 0 && node.boneIndex < (int)finalMats.size()) {
+            
+            // 1. Extract the local world-space origin of the bone joint primitive
+            const glm::mat4& boneModel = finalMats[node.boneIndex];
+            glm::vec3 boneWorldPos = glm::vec3(modelMatrix * boneModel * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
+
+            // 2. Project the world coordinate back onto the clip volume space
+            glm::vec4 clipSpace = vpMatrix * vec4(boneWorldPos, 1.0f);
+            
+            if (clipSpace.w > 0.001f) {
+                // Convert Normalized Device Coordinates [-1, 1] down into viewport pixels
+                glm::vec3 ndc = glm::vec3(clipSpace) / clipSpace.w;
+                
+                if (ndc.x >= -1.0f && ndc.x <= 1.0f && ndc.y >= -1.0f && ndc.y <= 1.0f) {
+                    ImVec2 screenPos(
+                        screenOffsetX + (ndc.x * 0.5f + 0.5f) * viewW,
+                        screenOffsetY + (1.0f - (ndc.y * 0.5f + 0.5f)) * viewH
+                    );
+
+                    // 3. Render clean billboard labels with a clear dark background mask
+                    std::string cleanName = node.name;
+                    // Trim Mixamo string markers to keep labels compact and legible
+                    size_t prefix = cleanName.find(":");
+                    if (prefix != std::string::npos) cleanName = cleanName.substr(prefix + 1);
+
+                    ImVec2 textSize = ImGui::CalcTextSize(cleanName.c_str());
+                    float paddingX = 4.0f;
+                    float paddingY = 2.0f;
+
+                    ImVec2 boxMin(screenPos.x - textSize.x * 0.5f - paddingX, screenPos.y - textSize.y * 0.5f - paddingY);
+                    ImVec2 boxMax(screenPos.x + textSize.x * 0.5f + paddingX, screenPos.y + textSize.y * 0.5f + paddingY);
+
+                    // Draw the background capsule mask first, then layer the text
+                    dl->AddRectFilled(boxMin, boxMax, boundingBg, 3.0f);
+                    dl->AddText(ImVec2(screenPos.x - textSize.x * 0.5f, screenPos.y - textSize.y * 0.5f), textBoneColor, cleanName.c_str());
+                }
+            }
+        }
+
+        // Cascade processing recursively down through child node channels
+        for (const auto& child : node.children) {
+            drawNodeTextBillboard(child);
+        }
+    };
+
+    // Initialize tracking at the skeletal system root node boundary anchor
+    drawNodeTextBillboard(skel->rootNode);
+}
+
+To wire this overlay smoothly into your engine workspace, make sure to add a call to UI::RenderSkeletalBillboardOverlay right inside your central RenderViewport loop (ui.cpp) directly after your FBO image attachment layer is drawn!
+Now that the dynamic asset and visualization subsystems are locked down, tell me:
+
+* Do you want to build an Asynchronous Disk Storage Garbage Collector to clear old clip buffers from RAM automatically after a hot-swap?
+* Should we expand the Profiler Panel to track background worker thread utilization metrics?
+* Are there any issues with Mixamo skeletal footprint mismatches (e.g. root rotation errors) when loading artist packs?
+
+
+## 📦 1. Multi-Layer Blending Inertial Crossfade System (PlayModeController)
+To eliminate sharp pose snapping when shifting dynamic animation packages or hot-swapping databases mid-tick, you must implement an analytical multi-layer blending system. This captures the active bone layout exactly before a swap occurs and smoothly decays its structural influence back onto the live running track.
+First, append this structural tracker definition to your PlayModeController tracking class variables:
+
+// Add this inside your PlayModeController definitions:struct BlendLayer {
+    std::vector<glm::mat4> boneSnapshot;
+    float weight = 1.0f;
+    float decaySpeed = 4.0f; // Crossfades seamlessly over 0.25 seconds (1.0 / 4.0)
+    bool active = false;
+};
+// Instanced array container inside PlayModeController to track active fading layersstd::vector<BlendLayer> m_activeBlendLayers;
+
+## Updated Blend-Layer Execution Pass
+Integrate this blending calculation pass inside your PlayModeController execution routines. This captures snapshot frames and blends them seamlessly into the active animator bone palette:
+
+void PlayModeController::playPreview(int index, float duration) {
+    if (!isLoaded()) return;
+
+    AnimatedCharacter& ch = character();
+    
+    // 1. Snapshot the exact active bone positions before forcing a structural layout change
+    if (ch.animator() && !ch.debugFinalBones().empty()) {
+        BlendLayer oldPose;
+        oldPose.boneSnapshot = ch.debugFinalBones();
+        oldPose.weight = 1.0f;
+        oldPose.active = true;
+        m_activeBlendLayers.push_back(std::move(oldPose));
+    }
+
+    // 2. Dispatch the standard clip preview slot selection safely
+    ch.playPreview(index, duration);
+}
+// Invoke this method inside your main update/render loop *immediately after* // the animator evaluates its bone matrix transform calculations:void PlayModeController::tickInertialBlender(float dt, std::vector<glm::mat4>& outMatrices) {
+    if (m_activeBlendLayers.empty() || outMatrices.empty()) return;
+
+    // Linearly interpolate historical snapshots back down over time
+    for (auto it = m_activeBlendLayers.begin(); it != m_activeBlendLayers.end();) {
+        if (!it->active) {
+            it = m_activeBlendLayers.erase(it);
+            continue;
+        }
+
+        // Advance decay clock ticks
+        it->weight -= it->decaySpeed * dt;
+        if (it->weight <= 0.0f) {
+            it->active = false;
+            it = m_activeBlendLayers.erase(it);
+        } else {
+            // Mix the snapshot matrix weight back across the live bones array
+            size_t minBones = std::min(outMatrices.size(), it->boneSnapshot.size());
+            for (size_t b = 0; b < minBones; ++b) {
+                // Blend historical transforms down to match current runtime structures
+                outMatrices[b] = glm::mix(outMatrices[b], it->boneSnapshot[b], it->weight);
+            }
+            ++it;
+        }
+    }
+}
+
+------------------------------
+## 🤖 2. Dynamic NPC Character Component Lifecycle Upgrades
+To make sure your Non-Playable Characters (NPCs) inherit the exact same dynamic loading capabilities as your central player bot (instead of being limited to a single static clip asset), update the ECS AnimatedCharacterComponent::reload interface loop. This approach utilizes an in-place flush to rebuild its internal motion databases safely.
+## Hardened NPC Component Pipeline
+
+// Add this implementation pipeline into your AnimatedCharacterComponent system block:bool AnimatedCharacterComponent::reload(const std::string& modelPath, const std::string& clipsPath) {
+    if (modelPath.empty() || clipsPath.empty()) return false;
+
+    // Access your central engine application manager context
+    auto& app = Editor::getEditorApplication();
+    
+    // 1. Force the custom controller to unpack its motion databases in place
+    if (this->character) {
+        // Run the dynamic packaging re-allocator
+        this->character->HotSwapCharacterPack(modelPath, clipsPath);
+        
+        // Force-tag baseline asset parameters cleanly
+        this->character->setGeospatialAssetKind(geo::AssetKind::Personnel);
+        return true;
+    }
+    
+    return false;
+}
+// Add this factory instantiation logic inside your main EntityManager implementation layout:ecs::Entity EntityManager::CreateAnimatedCharacterEntity(const std::string& fbxPath, 
+                                                         const std::string& clipsDir, 
+                                                         const glm::vec3& spawnPos,
+                                                         const glm::vec3& scale, 
+                                                         const glm::vec3& rotation,
+                                                         const std::string& context) {
+    ecs::World& world = g_editor.world();
+    ecs::Entity e = world.createEntityWithComponents<
+        ecs::TransformComponent, ecs::NameComponent, ecs::ModelComponent, ecs::AnimatedCharacterComponent>();
+        
+    if (!e.isValid()) return e;
+
+    // Apply baseline geometric transform tracking indices
+    auto* t = world.getComponentArchetype<ecs::TransformComponent>(e);
+    if (t) {
+        t->position = spawnPos;
+        t->scale = scale;
+        t->setEulerAngles(glm::radians(rotation));
+    }
+
+    auto* n = world.getComponentArchetype<ecs::NameComponent>(e);
+    if (n) n->setName("NPC " + BuildDisplayName(fbxPath));
+
+    // Allocate the underlying character tracking systems completely dynamically
+    auto* ac = world.getComponentArchetype<ecs::AnimatedCharacterComponent>(e);
+    if (ac) {
+        ac->clipsDir = clipsDir;
+        ac->character = std::make_unique<AnimatedCharacter>();
+        
+        // Execute the Hot-Swap asset loop to unpack file paths cleanly
+        ac->character->HotSwapCharacterPack(fbxPath, clipsDir);
+        
+        // Map baseline motion contexts safely
+        int contextIdx = 0;
+        if (context == "Crouch") contextIdx = 1;
+        else if (context == "Combat") contextIdx = 2;
+        ac->character->setMotionContext(static_cast<AnimatedCharacter::MotionContext>(contextIdx), 0.0f);
+    }
+
+    return e;
+}
+
+Now that the inertial blending systems and dynamic NPC lifecycles are ready to implement, let me know:
+
+* Should we look into connecting the tickInertialBlender method directly into your ModelRenderSystem where NPCs are animated?
+* Do you want to address Mixamo skeletal footprint anomalies (like root rotation axis flipping) that can crop up when loading external clip directories?
+
+
+To integrate the tickInertialBlender logic into your ModelRenderSystem for NPCs, you need to extend the system so that each NPC carries its own blending layer state (just like the player does) and updates it right after the skeleton evaluates its animation pass.
+Currently, your EditorApplication::renderSceneOnly (editor_application.cpp) updates your skinned NPCs via:
+
+editor.modelRenderSystem().update(ImGui::GetIO().DeltaTime);
+
+Under the hood, modelRenderSystem().renderAnimated() loops through entities with an AnimatedCharacterComponent or similar node, updates their internal bone palettes via Model::Draw(shader, animator), and passes them to the GPU.
+Here is the step-by-step refactor to inject inertial blending seamlessly into your NPC system pipeline.
+------------------------------
+## Step 1: Add a Blending Layer Cache to AnimatedCharacterComponent
+Each NPC needs its own isolated blend layer history. Instead of modifying your global system matrices, we store the historical snapshots directly on the ECS component side.
+Open your AnimatedCharacterComponent definition and add the BlendLayer structure and container array:
+
+// Add this inside your AnimatedCharacterComponent struct definition:struct NPCBlendLayer {
+    std::vector<glm::mat4> boneSnapshot;
+    float weight = 1.0f;
+    float decaySpeed = 4.0f; // Crossfades over 0.25 seconds
+    bool active = false;
+};
+// State storage array pinned per NPC entity instancestd::vector<NPCBlendLayer> activeBlendLayers;
+// Trigger method to queue a snapshot right before a clip or context shiftsvoid snapshotCurrentPose() {
+    if (character && character->animator() && !character->debugFinalBones().empty()) {
+        NPCBlendLayer layer;
+        layer.boneSnapshot = character->debugFinalBones();
+        layer.weight = 1.0f;
+        layer.active = true;
+        activeBlendLayers.push_back(std::move(layer));
+    }
+}
+
+------------------------------
+## Step 2: Update the ModelRenderSystem::update Loop
+Inside your ModelRenderSystem implementation (where you iterate over your active animated entities), you need to process the bone updates.
+After your Animator::Update(dt) pass completes—but before the matrices are locked for drawing—call the local blending routine to interpolate the snapshot weights directly over the freshly evaluated bone arrays:
+
+void ModelRenderSystem::update(float dt) {
+    auto& world = g_editor.world();
+
+    // Iterate over every entity that carries an active animated character setup
+    world.forEach<ecs::TransformComponent, ecs::AnimatedCharacterComponent>(
+        [&](ecs::EntityID eid, ecs::TransformComponent& t, ecs::AnimatedCharacterComponent& ac) {
+            
+            if (!ac.character || !ac.character->ready()) return;
+
+            // 1. Advance the standard logic clock, FSM, and skeletal layout calculations
+            // (This evaluates Animator::Update under the hood, writing to finalBoneMatrices)
+            ac.character->update(dt, ac.input, ac.terrainFunction);
+
+            // 2. Fetch the mutable reference to this frame's output bone matrices
+            Animator* animator = ac.character->animator();
+            if (!animator) return;
+
+            // We must bypass const constraints to smoothly modify the frame palette in-place
+            std::vector<glm::mat4>& outMatrices = const_cast<std::vector<glm::mat4>&>(
+                animator->GetFinalBoneMatrices()
+            );
+
+            if (ac.activeBlendLayers.empty() || outMatrices.empty()) return;
+
+            // 3. Run the Eased Inertial Decay Pass specifically for this NPC context
+            for (auto it = ac.activeBlendLayers.begin(); it != ac.activeBlendLayers.end();) {
+                if (!it->active) {
+                    it = ac.activeBlendLayers.erase(it);
+                    continue;
+                }
+
+                it->weight -= it->decaySpeed * dt;
+                if (it->weight <= 0.0f) {
+                    it->active = false;
+                    it = ac.activeBlendLayers.erase(it);
+                } else {
+                    // Mix historical snapshots seamlessly into current frame bone state calculations
+                    size_t minBones = std::min(outMatrices.size(), it->boneSnapshot.size());
+                    for (size_t b = 0; b < minBones; ++b) {
+                        outMatrices[b] = glm::mix(outMatrices[b], it->boneSnapshot[b], it->weight);
+                    }
+                    ++it;
+                }
+            }
+        }
+    );
+}
+
+------------------------------
+## Step 3: Connect UI Intersections Natively in ui.cpp
+To ensure an NPC actually utilizes this blending system when an artist manually forces a reload from the Details panel, update your AnimatedCharacterComponent interface hooks.
+By taking a snapshot before running HotSwapCharacterPack, the transition to a brand-new skeletal directory asset package will glide elegantly into position instead of instantly popping:
+
+// Update this block inside your RenderRightPanel Details view in ui.cpp:if (auto* ac = world.getComponentArchetype<ecs::AnimatedCharacterComponent>(ecs::Entity{selected});
+    ac && ac->character && ac->character->ready()
+    && ImGui::CollapsingHeader(ICON_FA_USER " Animated Character", ImGuiTreeNodeFlags_DefaultOpen)) {
+    
+    ImGui::TextDisabled("Model: %s", ac->get()->modelPath().c_str());
+    ImGui::Text(ICON_FA_FOLDER " Clips: %s", ac->clipsDir.c_str());
+    
+    if (ImGui::Button("Reload clips")) {
+        // Capture a clean snapshot of the live pose right before wiping memory channels
+        ac->snapshotCurrentPose();
+
+        if (ac->reload(ac->get()->modelPath(), ac->clipsDir)) {
+            EditorConsole::Log("Hot-reloaded NPC clips asynchronously with blend protection: " + ac->clipsDir);
+        } else {
+            EditorConsole::Log("NPC reload failed (check clips dir path configuration)", 2);
+        }
+    }
+}
+
+By decoupling the BlendLayer structural states and attaching them directly to individual AnimatedCharacterComponent blocks inside the ECS framework, your ModelRenderSystem will now run fully isolated, multi-threaded, inertialized crossfades for every single NPC present on your map landscape topology.
+Now that your rendering system supports dynamic crossfading, let me know:
+
+* Would you like help configuring bone masking weights so your animations can crossfade only on the upper body while keeping feet planted?
+* Should we address any root-motion desynchronisation issues that happen when custom clip cycles loop?
+
+
+

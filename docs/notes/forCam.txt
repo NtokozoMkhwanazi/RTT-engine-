@@ -1,0 +1,123 @@
+To make your camera feel like a professional game engine (such as Unreal or Unity) instead of a rigid first-person shooter, it needs to shift from an ego-centric (player-focused) mindset to a focus-centric (entity-driven) architecture.
+In a true game engine, the camera is an independent entity that handles Focus (framing a selection), Orbiting (inspecting a target), and Possession (attaching to a gameplay bot) using the same math block.
+Here is a breakdown of what a professional engine camera look system looks like, followed by how to fix your camera code to make selections and target tracking buttery smooth.
+------------------------------
+## 1. The Anatomy of an Engine Camera System
+
+| Feature | How FPS Cameras Do It (Your Current Setup) | How Engine Cameras Actually Do It |
+|---|---|---|
+| Center of Universe | The Camera Position (Eye). Everything is calculated as an offset out from the eye. | The Target / Anchor Point (Pivot). The camera position is just a slave to this point. |
+| Selection / Focus | Ignored. You have to fly manually over to an object with WASD. | Pressing "F" or clicking an entity smoothly interpolates the Pivot to that object's position. |
+| Orbit Behavior | Drags the mouse to look around in world space. | Drags the mouse to rotate the eye around the active Pivot radius. |
+| Smoothing | Linear (mix/lerp) per axis, which causes lag or elastic rubber-banding. | Frame-rate independent Exponential Decay or Critically Damped Springs on the pivot itself. |
+
+------------------------------
+## 2. Why your current modes aren't smooth
+Looking at your flyCamera and OrbitCamera code, you have a few structural problems:
+
+   1. Conflicting Conversions: flyCamera::updateCameraVectors() calculates its position by forcing Target minus an offset. However, if your game loop updates Position directly during free-fly mode, your Target calculation becomes corrupted or desynced the moment you switch back to an object look mode.
+   2. Hard Cuts: When you change modes or targets, your systems instantly teleport or experience a violent orientation snap because firstMouse triggers right away.
+   3. No Smooth Focal Glide: Your CameraSwitch::DestinationPose creates the math for smooth transitions, but your camera classes aren't actually using it to blend their internal properties over time.
+
+------------------------------
+## 3. Step-by-Step Fixes to Drive Camera via Selection## Step A: Unify the Target Anchor inside flyCamera
+Change your flyCamera architecture so it explicitly supports an engine-wide Focus Target. When an object is chosen, the camera moves its target position smoothly.
+Add a tracking variable and an explicit Focus function inside your flyCamera class:
+
+// Inside flyCamera class definitionspublic:
+    glm::vec3 InterpolatedTarget; // Smoothly moves toward selection
+    bool IsGlidingToFocus = false;
+    float GlideDuration = 0.4f;   // Seconds to frame the object
+    float GlideTimer = 0.0f;
+    
+    glm::vec3 GlideStartPos;
+    glm::vec3 GlideStartTgt;
+    glm::vec3 GlideEndPos;
+    glm::vec3 GlideEndTgt;
+
+    // Call this whenever an Entity or Prop is clicked in the viewport or outliner!
+    void FocusOnEntity(const glm::vec3& entityPos, float boundingRadius = 2.0f) {
+        GlideStartPos = Position;
+        GlideStartTgt = Target;
+        
+        // Keep our look angles, but calculate a perfect framing distance based on object size
+        DistanceToTarget = glm::clamp(boundingRadius * 2.5f, MinDistance, MaxDistance);
+        
+        float cosPitch = cos(glm::radians(Pitch));
+        glm::vec3 offset;
+        offset.x = DistanceToTarget * cos(glm::radians(Yaw)) * cosPitch;
+        offset.y = DistanceToTarget * sin(glm::radians(Pitch));
+        offset.z = DistanceToTarget * sin(glm::radians(Yaw)) * cosPitch;
+
+        GlideEndTgt = entityPos;
+        GlideEndPos = entityPos - offset; // Frame perfectly behind current angle
+        
+        GlideTimer = 0.0f;
+        IsGlidingToFocus = true;
+    }
+
+## Step B: Implement a Frame-Rate Independent Blend Loop
+Inside your camera's main per-frame update loop (or inside the application tick), replace the instant assignment with an exponential smoothing algorithm or a smoothstep interpolation curve:
+
+void UpdateEngineCamera(float deltaTime) {
+    if (IsGlidingToFocus) {
+        GlideTimer += deltaTime;
+        float t = glm::clamp(GlideTimer / GlideDuration, 0.0f, 1.0f);
+        
+        // Use an elegant EaseInOut curve to remove mechanical pops
+        float smoothT = t * t * (3.0f - 2.0f * t); 
+        
+        Position = glm::mix(GlideStartPos, GlideEndPos, smoothT);
+        Target = glm::mix(GlideStartTgt, GlideEndTgt, smoothT);
+        
+        if (t >= 1.0f) {
+            IsGlidingToFocus = false;
+        }
+        return; // Bypass normal inputs while focusing
+    }
+    
+    // Normal follow logic for gameplay bots (using Exponential Decay)
+    if (cameraMode == CameraMode::THIRD_PERSON) {
+        // Smoothly track character pivot points without hard attachments
+        float blendFactor = 1.0f - std::exp(-followSpeed * deltaTime);
+        Target = glm::mix(Target, DesiredBotPosition, blendFactor);
+        updateCameraVectors();
+    }
+}
+
+## Step C: Wire Visual Selections to the Camera focus
+In your viewport click routing inside ui.cpp (where you handle picking), trigger the focus immediately when an entity or prop is chosen.
+Look at how you handle selection in ui.cpp:
+
+// Inside ui.cpp Viewport Selection Blockif (wr.raycastProps(ray.first, ray.second, 1000.0f, hitDist, hitIdx, hitPt, hitN)) {
+    editor.setSelectedPropInstance(hitIdx);
+    
+    // FIX: Command the camera to focus smoothly on the selected instance matrix position
+    if (auto* cam = editor.camera()) {
+        SimpleModelInstance& inst = wr.propInstance(hitIdx);
+        glm::vec3 propCenter = glm::vec3(inst.modelMatrix[3]);
+        cam->FocusOnEntity(propCenter, 3.0f); // 3.0f default radius
+    }
+}
+
+Do the exact same thing inside RenderOutlinerPanel when a row is clicked:
+
+if (clicked) {
+    selected = entry.id;
+    // FIX: Push target alignment to the camera
+    ecs::TransformComponent* t = editor.world().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{selected});
+    if (t && editor.camera()) {
+        editor.camera()->FocusOnEntity(t->position, glm::length(t->scale));
+    }
+}
+
+## 4. Making Character Following Feel Fluid
+Your ThirdPersonCamera implementation utilizes config.orientToCharacterForward. If this toggles instantly, the view will snap aggressively when a player presses a movement key.
+To create smooth locomotion framing, ensure your orientSmoothRate uses a low threshold mask:
+
+* Dead-zones: Do not adjust camera angles if input.moveMagnitude < 0.1f. This keeps the camera perfectly still when the character is performing idle animations or small turning actions.
+* Velocity-biased tracking: Align the camera target to where the character is heading (velocity vector) rather than their exact structural model position. This reveals the landscape in front of the moving entity.
+
+Would you like to write a unified tracking system that merges your separate flyCamera and OrbitCamera classes together, or should we refine the collision avoidance math so it stops clipping behind large props when focusing?
+
+

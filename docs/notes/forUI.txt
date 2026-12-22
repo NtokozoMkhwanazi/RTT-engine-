@@ -1,0 +1,342 @@
+Here is the blueprint for resolving both architectural challenges: decoupling the UI state from your engine core and implementing an elegant multi-object batch modification processor in your details panel.
+
+Part 1: Decoupling UI State from Engine Core (The Architecture)
+
+Right now, your layout configurations, transient drag operations (isDraggingLeftSplit), and input buffers (sceneFile) live close to your system state loops. To fix this, you should adopt an isolated, message-driven UI state machine pattern.
+
+1. The Isolated State & Command Queue Architecture
+
+Instead of the UI directly reading and writing to mutable fields inside your World, PhysicsWorld, or WorldManager, the UI reads from a read-only Frame Reflection Snapshot and writes to a thread-safe UI Command Queue.
+[Engine Run-Loop Systems] 
+       │
+       ├─► Generates ──► [Frame Reflection Snapshot] ──► (Read-Only) ─┐
+       │                                                              ▼
+[UI Command Processor] ◄── Consumes Actions ◄── [Command Queue] ◄── [ImGui Panels]
+
+2. C++ Implementation Blueprint
+
+This setup decouples your core engine classes entirely. ImGui interacts only with transient structures and fires transactions downstream.
+cpp
+// ============================================================================
+// UI_Bridge.h - Structural Message-Passing Framework
+// ============================================================================
+#pragma once
+#include <glm/glm.hpp>
+#include <vector>
+#include <string>
+#include "ecs/ECS.h"
+
+namespace UI {
+
+    // 1. Thread-safe/Isolated UI Commands
+    enum class CommandType {
+        UpdateTransform,
+        SpawnPrimitive,
+        SetAtmosphereCvar,
+        HotSwapSkybox
+    };
+
+    struct UICommand {
+        CommandType type;
+        ecs::EntityID targetEntity{0};
+        int subIndex{0};
+        float floatValues[4]{0.0f};
+        std::string stringValue;
+    };
+
+    class UICommandQueue {
+    public:
+        static void Push(const UICommand& cmd) {
+            getInstance().m_queue.push_back(cmd);
+        }
+        
+        static std::vector<UICommand> Flush() {
+            auto& inst = getInstance();
+            std::vector<UICommand> local = std::move(inst.m_queue);
+            inst.m_queue.clear();
+            return local;
+        }
+    private:
+        static UICommandQueue& getInstance() {
+            static UICommandQueue instance;
+            return instance;
+        }
+        std::vector<UICommand> m_queue;
+    };
+
+    // 2. Transformed Engine State Reflection (Isolated View Data)
+    struct ReflectionSnapshot {
+        size_t activeEntityCount{0};
+        float currentPhysicsStepTimeMs{0.0f};
+        bool isForwardRendererActive{true};
+        // Clean copies of data so ImGui never races with worker threads
+    };
+}
+Use code with caution.
+
+Part 2: Multi-Object Batch Modification (The Details Panel)
+
+To handle the [Mixed Values] scenario cleanly, your panels need to detect variation across selection registers and compute component delta shifts across arrays without corrupting unique offsets.
+
+1. Component Property Extraction Strategy
+
+To evaluate properties across multiple selected entities, use a variadic component introspection filter:
+• Pass 1: Query the active selection vector. Check if all target elements possess the targeted component.
+• Pass 2: Check if values match across the array. If any element varies by a tolerance epsilon (ε), activate the [Mixed Values] indeterminate display layout.
+• Pass 3: If modified via an ImGui input event, calculate a delta offset (Δ) or assign an absolute override across the batched references.
+
+2. C++ Implementation Blueprint
+
+This clean implementation replaces the rigid logic in your current details panel to support proper component batch updates:
+cpp
+// ============================================================================
+// UI_BatchProcessor.h - Multi-Object Value Reflector
+// ============================================================================
+#pragma once
+#include <imgui.h>
+#include <glm/glm.hpp>
+#include <vector>
+#include "ecs/ECS.h"
+#include "ecs/components/Components.h"
+
+namespace UI {
+
+    template<typename ComponentType, typename ValueType>
+    void RenderBatchPropertyField(
+        const std::vector<ecs::EntityID>& selection,
+        ecs::World& world,
+        const char* label,
+        ValueType (ComponentType::*propertyField),
+        float speed, float minVal, float maxVal, const char* format) 
+    {
+        if (selection.empty()) return;
+
+        bool mixedValues = false;
+        ComponentType* firstComp = world.getComponentArchetype<ComponentType>(ecs::Entity{selection[0]});
+        if (!firstComp) return;
+
+        ValueType referenceValue = firstComp->*propertyField;
+
+        // 1. Analyze if values are mixed across the selection array
+        for (size_t i = 1; i < selection.size(); ++i) {
+            ComponentType* comp = world.getComponentArchetype<ComponentType>(ecs::Entity{selection[i]});
+            if (!comp) continue;
+            
+            if (comp->*propertyField != referenceValue) {
+                mixedValues = true;
+                break;
+            }
+        }
+
+        // 2. Assign unique text inputs/labels based on mixed matrix states
+        ImGui::TextUnformatted(label);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1.0f);
+
+        char labelId[128];
+        std::snprintf(labelId, sizeof(labelId), "##batch_%s", label);
+
+        if (mixedValues) {
+            // Display indeterminate state layout using a clear visual style hint
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.6f, 0.2f, 1.0f));
+            ValueType tempValue = referenceValue; 
+            
+            if (ImGui::DragFloat(labelId, &tempValue, speed, minVal, maxVal, "[Mixed Values]")) {
+                // Compute the relative change step relative to the primary entity
+                float deltaValue = tempValue - referenceValue;
+                
+                // 3. Propagate relative structural changes back across active layers
+                for (ecs::EntityID id : selection) {
+                    ComponentType* comp = world.getComponentArchetype<ComponentType>(ecs::Entity{id});
+                    if (comp) {
+                        comp->*propertyField += deltaValue;
+                        // Trigger cache validation states cleanly via component routing
+                        if constexpr (std::is_same_v<ComponentType, ecs::TransformComponent>) {
+                            comp->markDirty();
+                        }
+                    }
+                }
+            }
+            ImGui::PopStyleColor();
+        } else {
+            // Values are uniform across the batch, render a standard direct slider
+            if (ImGui::DragFloat(labelId, &referenceValue, speed, minVal, maxVal, format)) {
+                for (ecs::EntityID id : selection) {
+                    ComponentType* comp = world.getComponentArchetype<ComponentType>(ecs::Entity{id});
+                    if (comp) {
+                        comp->*propertyField = referenceValue;
+                        if constexpr (std::is_same_v<ComponentType, ecs::TransformComponent>) {
+                            comp->markDirty();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+Use code with caution.
+
+3. How It Integrates into Your Code
+
+In your details panel loop, you can clean up your logic by replacing individual lines with a clean batch wrapper call:
+cpp
+// Instead of custom single-entity if (t) checks, use the batch runner:
+if (editor.uiState.selectedEntities.size() > 1) {
+    UI::RenderBatchPropertyField<ecs::TransformComponent, float>(
+        editor.uiState.selectedEntities, editor.world(), 
+        "Location X", &ecs::TransformComponent::position.x, 
+        0.1f, -1000.0f, 1000.0f, "%.2f m"
+    );
+}
+Use code with caution.
+Would you like to build out a centralized System Command Processor that reads this new UI::UICommandQueue to safely update fields inside your multithreaded ECS Job System Threads?
+
+Yes — and it's now built. See editor/ui_system_command_processor.h + .cpp and the
+one-line integration in EditorApplication::update(). Below is how it closes the loop.
+
+Part 3: The Centralized System Command Processor (built)
+
+The processor is the single consumer of UI::UICommandQueue. ImGui only ever
+touches the transient queue; the processor is the ONLY code that mutates the ECS
+World from a UI-originated action. It lives in editor/ui_system_command_processor.
+Files:
+  editor/ui_system_command_processor.h   // queue (hardened, thread-safe) + processor class
+  editor/ui_system_command_processor.cpp // apply logic + parallel transform dispatch
+
+1. The Hardened Queue
+
+forUI.txt's blueprint declared UICommandQueue but used a plain std::vector with no
+synchronization (the comment claimed "thread-safe" but the code wasn't). The real
+one is lock-guarded and lives as a global singleton:
+
+cpp
+namespace UI {
+UICommandQueue& CommandQueue();          // global singleton ImGui pushes to
+}
+// push from any thread (UI thread, editor thread):
+UI::CommandQueue().push(UI::UICommand::MakeTransform(...));
+// or the static conveniences that delegate to the same singleton:
+UI::UICommandQueue::Push(myCmd);
+auto pending = UI::UICommandQueue::Flush();   // atomic drain
+
+
+2. Command types and how they're applied
+
+The UICommand.CommandType set from Part 1 is honored verbatim, with concrete
+engine semantics:
+
+  CommandType::            Who applies it?        Engine target
+  ───────────────────────  ───────────────────────  ──────────────────────────────
+  UpdateTransform          JobSystem workers        ecs::TransformComponent (pos/scale/euler)
+  SpawnPrimitive           calling (editor) thread  new entity w/ Transform+Mesh+Name+Layer
+  SetAtmosphereCvar        calling thread           lighting::CVar registry (default)
+  HotSwapSkybox            calling thread           wired callback -> RenderPipeline
+
+UpdateTransform semantics (the field the batch slider writes):
+  subIndex  = int(UI::TransformField)   // PositionX..Z, ScaleX..Z, EulerX..Z
+  floatValues[0..2] = (x, y, z)
+  floatValues[3] != 0   => treat as RELATIVE offset (delta); else ABSOLUTE.
+
+3. The safety model that makes "updates inside the JobSystem threads" sound
+
+The trap: writing the same component from two workers is a data race. The
+processor guarantees mutual exclusion by entity, not by lock, using two rules:
+
+  (a) De-dupe per (targetEntity, field). A slider drag on X and a slider drag on
+      Y for the SAME entity must both survive, so the dedup key is the pair
+      (entity, field) with last-push-wins per field -- NOT the entity alone.
+
+      std::unordered_map<uint64_t, UICommand> seen;
+      for (auto& c : cmds) {
+          uint64_t key = (uint64_t(c.targetEntity) << 32) | uint64_t(uint32_t(c.subIndex));
+          seen[key] = c;           // later write overwrites an earlier one
+      }
+
+  (b) Partition by entity HASH. Every command for a given entity lands in the
+      SAME bucket (targetEntity % bucketCount), so buckets are pairwise
+      entity-disjoint: two workers can never touch the same component instance,
+      and an entity's own multi-field writes run sequentially inside its one
+      worker.
+
+      const size_t bucketCount = std::min(workers, n);
+      std::vector<std::vector<UICommand>> buckets(bucketCount);
+      for (auto& kv : seen) {
+          UICommand c = std::move(kv.second);
+          buckets[c.targetEntity % bucketCount].push_back(std::move(c));
+      }
+      // one addJob per non-empty bucket...
+
+  (c) Barrier before render. Every bucket job is waited on (JobHandle::wait, which
+      also work-steals on the main thread) before process() returns, which is
+      BEFORE m_worldManager.update() and renderSceneOnly() forEach the world. No
+      stale or half-applied transforms ever reach the render pass.
+
+Structural commands (SpawnPrimitive, AtmoCvar, Skybox) NEVER run on a worker:
+SpawnPrimitive restructures archetype storage (createEntityWithComponents moves
+chunks around), and the settings commands touch renderer/cvar globals. They are
+applied synchronously on the editor thread inside process() before the transform
+batch is even partitioned.
+
+4. How it integrates into the run loop
+
+EditorApplication::update() calls it as the very first step (editor/editor_application.cpp):
+
+cpp
+void EditorApplication::update(float dt) {
+    // forUI.txt Part 3 -- applied before world/terrain update + render, so every
+    // committed transform write is visible to this frame's renderSceneOnly().
+    {
+        static UI::SystemCommandProcessor cmdProc(g_editor.world());
+        static const bool wired = [p = &cmdProc] {
+            // SetAtmosphereCvar already defaults to the live CVar registry; this
+            // override would persist to Config + sync LightingEnvironment.
+            // p->setCvarSetCallback([](const std::string& name, float v) { ... });
+
+            // HotSwapSkybox: renderer-specific -> wire here.
+            p->setSkyboxSwapCallback([](const std::string& dir) {
+                std::string base = dir;
+                if (!base.empty() && base.back() != '/') base += "/";
+                const std::vector<std::string> faces = {
+                    base + "px.jpg", base + "nx.jpg", base + "py.jpg",
+                    base + "ny.jpg", base + "pz.jpg", base + "nz.jpg"
+                };
+                bool ok = true;
+                for (const auto& f : faces) if (!std::filesystem::exists(f)) { ok = false; break; }
+                if (ok) {
+                    Render::RenderPipeline::getInstance().UpdateSkyboxTexture(faces);
+                    EditorConsole::Log("[Atmosphere] Skybox cubemap hot-swapped (UI command).");
+                } else {
+                    EditorConsole::Log("[Atmosphere] Skybox hot-swap failed: missing cubemap face.", 2);
+                }
+            });
+            return true;
+        }();
+        (void)wired;
+        cmdProc.process();     // drains CommandQueue() and applies everything
+    }
+
+    m_worldManager.update(worldUpdateCameraPos(...), dt);
+    ... // ProcessPlacementConstraints, play-mode tick, render (renderSceneOnly)
+}
+
+The parallel transform path uses g_editor.world().getJobSystem() (the ECS JobSystem's
+worker pool). If the pool has zero workers (or only one command survived dedup), it
+transparently falls back to an inline pass on the calling thread -- always correct.
+
+5. Telemetry
+
+process() returns a Result struct so a profiler/HUD can show per-frame throughput:
+
+cpp
+UI::SystemCommandProcessor::Result r = cmdProc.process();
+// r.updateTransform, r.spawnPrimitive, r.atmosphereCvar, r.skyboxSwap, r.dropped
+
+Reflectionsnapshot is available for the read-only panels:
+cpp
+UI::ReflectionSnapshot snap = cmdProc.captureSnapshot();   // activeEntityCount, etc.
+g_editor.uiState.skyboxParams / .physicalSkyParams are filled by an installed extender.
+
+Status: implemented (editor/ui_system_command_processor.{h,cpp}), compiled clean under
+-Wall -Wextra, and runtime-verified (parallel transform writes across JobSystem
+workers, entity-disjoint, no deadlocks; per-(entity,field) dedup; SpawnPrimitive
+creates a live entity; SetAtmosphereCvar writes the live CVar).

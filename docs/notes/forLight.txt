@@ -1,0 +1,297 @@
+An audit of your camera system (OrbitCamera) reveals multiple critical bugs, including a floating-point division-by-zero risk, an unclamped trigonometric wrapping vulnerability, and UI frame-locking side effects when combined with dockable ImGui panel contexts.
+Here is the deep-dive analysis of these bugs and how to fix them:
+------------------------------
+## 1. 🚨 Critical Math, Division-by-Zero, & Gimbal Lock Bugs## Bug AN: Floating-Point Denormalization and Division-by-Zero LookAt Stalls
+
+* The File: OrbitCamera (source file 19)
+* The Bug: Inside your mouse scroll handler, you protect against a zero-radius camera layout with this clamp:
+
+if (radius < 1.0f) radius = 0.000000000000001f;
+
+While this prevents radius from technically hitting exactly 0.0f, setting it to an extreme sub-normal float value (1e-15) triggers a serious mathematical side effect inside getViewMatrix():
+
+glm::vec3 position = getPosition();return glm::lookAt(position, target, glm::vec3(0.0f, 1.0f, 0.0f));
+
+When radius drops to 1e-15, position becomes mathematically equal to target within standard float single-precision limits. glm::lookAt subtracts target from position to calculate the camera's look-direction vector. This yields a zero vector (0, 0, 0). When GLM attempts to normalize this direction vector, it divides by zero, filling your View Matrix with NaN (Not a Number) values. The 3D scene immediately disappears, rendering a completely blank viewport that cannot be recovered.
+* The Fix: Enforce a healthy, stable minimum zoom distance (e.g., 0.1f or 0.5f) so the camera can never clip directly into its focal target point:
+
+void processMouseScroll(double yoffset) {
+    radius -= yoffset * zoomSpeed;
+    if (radius < 0.2f) radius = 0.2f; // Keeps look-direction vector math stable
+    if (radius > 30.0f) radius = 30.0f;
+}
+
+
+## Bug AO: Unclamped Floating-Point Trigonometric Precision Wrapping
+
+* The File: OrbitCamera (source file 19)
+* The Bug: Look at your rotation mutation mechanics inside processMouseMovement:
+
+yaw += xoffset * sensitivity;
+
+While you clamp your pitch boundaries to prevent the camera from flipping upside down, your yaw value accumulates indefinitely without any modular boundary wrapping. If a user orbits objects in a complex scene for an extended editing session, yaw can grow to thousands of degrees. As the float value grows larger, single-precision floating-point numbers lose precision (sub-normal drift). Eventually, adding small mouse offsets (xoffset * sensitivity) fails to change the raw floating-point value at all, causing the horizontal orbit mechanics to permanently lock up or stutter.
+* The Fix: Wrap the horizontal yaw parameters using a clean modular float routine (fmodf) to keep them within a standard [0.0f, 360.0f] or [-180.0f, 180.0f] range:
+
+yaw += xoffset * sensitivity;
+yaw = std::fmod(yaw, 360.0f); // Prevents float precision degradation over time
+
+
+------------------------------
+## 2. 🪲 ImGui Docking-Pane State Desynchronization Bugs## Bug AP: The "First Mouse Grab" Jump Vector Attack
+
+* The File: OrbitCamera (source file 19)
+* The Bug: Look at your mouse initialization guard:
+
+if (firstMouse) {
+    lastX = xpos;
+    lastY = ypos;
+    firstMouse = false;
+}
+
+Your camera sets firstMouse = false on its absolute first coordinate sample. However, if your user moves their cursor across secondary layout panels (like selecting models inside the outliner or adjusting materials) and then clicks into the 3D viewport to start an orbit, xpos and ypos will contain coordinates far away from where the cursor was when the app originally launched. This creates a massive delta offset (xoffset), causing the camera matrix to violently snap to a random angle the instant they click the pane.
+* The Fix: Reset the firstMouse flag back to true whenever the user releases the viewport mouse click button or leaves the window focus boundaries. This forces the system to sample a clean baseline coordinate whenever a new grab operation starts.
+
+------------------------------
+## Direct Feature Comparison Table: Camera Framework Metrics
+Here is a system status overview comparing your current camera architecture with a stable, production-ready implementation:
+
+| Operational Metric Profile | Your Current Implementation | Hardened Implementation (Recommended) |
+|---|---|---|
+| Pipeline Exception Protection | 🔴 Vulnerable (NaN crashes on full zoom-in). | 🟢 Safe (Minimum radius prevents division by zero). |
+| Trigonometric Stability | 🔴 Vulnerable (Horizontal rotation stutters over time). | 🟢 Stable (Modular float wrapping preserves precision). |
+| Pane Entry Interaction | ⚠️ Broken (Snaps violently when entering the panel). | 🟢 Smooth (Dynamic re-seeding tracks mouse down states). |
+
+To continue stabilizing your engine's viewport systems, let me know if you would like me to:
+
+* Provide a completely refactored version of OrbitCamera that implements these NaN preservation fences and modular rotation wrapping.
+* Audit your main viewport event processing loops to see how mouse clicks transition between ImGui panels and these camera functions.
+
+
+An audit of your Core Configuration Engine, Lighting Pipeline, and Analytic Atmospheric Systems (CVar.cpp, LightingSystem.cpp, LightingEnvironment.cpp, and PhysicalSky.cpp) reveals serious architectural bugs. These range from fatal buffer-overrun crashes during parsing to GPU-stalling vector reallocations and infinite values (NaN) in the shader pipelines.
+------------------------------
+## 1. 🚨 Core Configuration Engine & String Allocation Crashes## Bug AQ: Fatal Buffer Overrun / Undefined Behavior in CVar::loadFromFile Inline Comment Stripping
+
+* The File: CVar.cpp (source file 20)
+* The Bug: Look closely at your character scanning loop designed to strip comments out of value tokens:
+
+for (size_t i = 0; i < val.size(); ++i) {
+    if (val[i] == '#' || val[i] == ';') { val.resize(i); break; }
+}
+
+val.resize(i) changes the string's length in place. While the inline break; prevents the loop from continuing after a comment character is found, your code has an issue if val contains multiple comment markers or if trailing modifications happen prior to the loop.More critically, look at how key and val are extracted right before this snippet:
+
+std::string key = line.substr(0, eq);std::string val = line.substr(eq + 1); // Substring can include spaces and control characters
+
+If an artist accidentally saves an invalid INI configuration row with an incomplete configuration format (e.g., sun_direction = with no value trailing the equals sign), val becomes an empty string (val.size() == 0). Under specific build profiles, calling val[i] can check unallocated boundaries or trigger an unhandled out-of-bounds memory access inside the standard library container, crashing the editor on startup.
+* The Fix: Protect the string parsing sequence with an explicit emptyness check before running the index loop:
+
+trim(key); trim(val);if (val.empty()) continue; // Skip lines with empty values completely
+size_t commentPos = val.find_first_of("#;");if (commentPos != std::string::npos) {
+    val.resize(commentPos);
+    trim(val);
+}
+
+
+## Bug AR: Unbounded Memory Bloat via Type-Mismatched Overwrites in findOrCreate
+
+* The File: CVar.cpp (source file 20)
+* The Bug: Look at your type-safety validation filter inside findOrCreate:
+
+if (it != m_nameToIndex.end()) {
+    const Entry& e = m_entries[it->second];
+    if (e.type != typeHint) {
+        CVarHandle bad; bad.id = UINT32_MAX; bad.type = 0; return bad; // Returns error handle
+    }
+    return CVarHandle{e.id, static_cast<uint8_t>(e.type)};
+}
+
+Now look at how your legacy string-keyed configuration methods invoke this internal factory (e.g., setFloat):
+
+void CVar::setFloat(const std::string& name, float v) {
+    CVarHandle h = findOrCreate(name, CVarType::Float, v, glm::vec3(0.0f), std::string());
+    if (h.valid()) m_floatValues[h.id] = v; // Writes data safely if valid
+}
+
+If a name exists under a different type layout, findOrCreate correctly catches the problem and returns a bad error handle. However, look at what happens inside loadFromFile if a token parse fails:
+
+try {
+    setFloat(key, std::stof(toks[0]));
+} catch (...) {
+    setString(key, toks[0]); // FALLBACK CRASH PATH
+}
+
+If a variable changes types in the configuration file, setString calls findOrCreate with a CVarType::String type hint. findOrCreate sees the mismatch and returns a bad handle (id = UINT32_MAX). Because setString contains the identical logic pattern:
+
+if (h.valid()) m_stringValues[h.id] = v;
+
+It skips the assignment safely. However, because loadFromFile runs sequentially every single time the engine starts, it fails to log this type mismatch to the console. This causes configuration variables to quietly drop out of the pipeline, leaving artists wondering why their changes aren't working.
+
+------------------------------
+## 2. 🚨 GPU Pipeline Stalls & Vector Allocation Fragmentation## Bug AS: High-Overhead Vector Reallocations Inside LightingSystem::categorizeLights
+
+* The File: LightingSystem.cpp (source file 25)
+* The Bug: Your structural grouping method clears and repopulates typed array segments whenever any light is added, updated, or removed from the pipeline:
+
+void LightingSystem::categorizeLights() {
+    directionalLights.clear();
+    pointLights.clear();
+    spotLights.clear();
+
+    for (const auto& light : lights) {
+        switch (light.type) {
+            case LightType::DIRECTIONAL: directionalLights.push_back(light); break;
+            // ... pushes into pointLights and spotLights sequentially ...
+
+std::vector::clear() resets the collection size to zero but keeps the existing memory allocation capacity intact. However, calling push_back continuously across frame-driven level switches causes your vectors to repeatedly overshoot their capacity limits. This forces the engine to trigger sudden heap allocations and memory moves behind the scenes. This fragments the heap and causes noticeble frame drops when placing or destroying multiple light sources in the editor.
+* The Fix: Prevent reallocations by using reserve() to size the vectors to match the lights source array capacity right before running the grouping loop:
+
+void LightingSystem::categorizeLights() {
+    directionalLights.clear();
+    pointLights.clear();
+    spotLights.clear();
+
+    size_t count = lights.size();
+    directionalLights.reserve(count);
+    pointLights.reserve(count);
+    spotLights.reserve(count);
+
+    // Run categorization loop...
+}
+
+
+------------------------------
+## 3. 🚨 Atmospheric Domain Math & Infinite Vector (NaN) Exploits## Bug AT: Domain Exception NaN Explosions in PhysicalSky::evaluate
+
+* The File: PhysicalSky.cpp (source file 27)
+* The Bug: Look closely at your inverse trigonometric math step used to track zenith parameters:
+
+const float cosTheta = clamp01(glm::dot(V, UP));  // Clamps value strictly to [0.0f, 1.0f]const float theta    = std::acos(cosTheta);
+
+Due to standard floating-point rounding errors in vector math, computing a dot product (glm::dot(V, UP)) can sometimes return a value slightly higher than 1.0f (e.g., 1.00000012f). While your clamp01 helper limits this back to exactly 1.0f, look at how cosTheta is consumed inside your path depth calculations:
+
+const float rayDepth = 1.0f / (cosTheta + 0.15f);
+
+This is fine, but check your Mie scattering calculation path:
+
+const float hh = 1.0f + g * g - 2.0f * g * cosGamma;const float miePhase = (1.0f - g * g) / (hh * std::sqrt(hh));
+
+If a developer sets the asymmetry factor g to exactly 1.0f via a custom editor script, and a camera angle lines up perfectly with the sun vector (cosGamma = 1.0f), the value of hh drops to exactly 0.0f (1.0 + 1.0 - 2.0 = 0.0). std::sqrt(hh) then evaluates to 0.0f, causing a division by zero that fills your sky scattering calculations with infinite values (NaN). This turns the entire skybox pitch-black or pure white instantly.
+* The Fix: Inject a tiny mathematical safety margin (epsilon) to ensure the phase denominator can never drop to zero, regardless of your configuration settings:
+
+const float hh = std::max(1.0f + g * g - 2.0f * g * cosGamma, 1e-5f);const float miePhase = (1.0f - g * g) / (hh * std::sqrt(hh));
+
+
+------------------------------
+## Direct Feature Comparison Table: Component Reliability Metrics
+An overview of how your core lighting and configuration engine files stack up:
+
+| Core Architecture File | Primary Hazard Profile | Performance Impact | Structural Urgency |
+|---|---|---|---|
+| CVar.cpp | 🔴 High (String access violation via bad inputs) | Crash-on-load during application start | Critical (Apply input parsing guards) |
+| LightingSystem.cpp | ⚠️ Medium (Heap allocation fragmentation) | Stuttering frames when modifying level lights | Medium (Enforce explicit capacity reserves) |
+| PhysicalSky.cpp | 🔴 High (NaN generation on sun alignment) | Viewport turns black at specific look angles | High (Apply denominator safety fences) |
+
+------------------------------
+## Clean Engine Architecture Checklist
+To ensure your layout variables stay thread-safe and isolated going forward, follow this architectural flow graph across your modules:
+
+ ┌───────────────────────────────────────┐
+ │   CVar INI Config Storage Engine      │  ◄── Safely parses tokens, handling comments and types
+ └──────────────────┬────────────────────┘
+                    │
+                    ▼  Pushes Cached Handles O(1)
+ ┌───────────────────────────────────────┐
+ │     LightingEnvironment Blueprint     │  ◄── Blends lighting frames gracefully over time
+ └──────────────────┬────────────────────┘
+                    │
+                    ▼  Passes Explicit Frame Context
+ ┌───────────────────────────────────────┐
+ │   Target Thread-Safe Render Batches   │  ◄── Renders components with zero singleton locks
+ └───────────────────────────────────────┘
+
+We have audited your configuration managers, lighting systems, character engines, layout framebuffers, and tool gizmos.
+To complete the hardening of your framework, let me know how you'd like to proceed:
+
+* Should I generate a fully refactored, robust version of CVar.cpp to secure your engine against string input crashes?
+* Would you like me to rewrite LightingSystem.cpp with optimized, pre-allocated memory tracks?
+* Or should we focus on auditing another engine module in your project?
+An audit of your Clustered / Forward+ Light Binning Architecture (ClusteredForward.h and ClusteredForward.cpp) reveals severe algorithmic bottlenecks, vector memory out-of-bounds corruption hazards, and projection mismatches that render the culling grid functionally non-viable under production workloads.
+------------------------------
+## 1. 🚨 Algorithmic Complexity & Frame-Locking Bottlenecks## Bug AU: O(N * M) Brute-Force Double Pass Choking the Main Thread
+
+* The File: ClusteredForward.cpp (source file 31)
+* The Bug: Look at your first counting pass inside binLights:
+
+const int count = grid.clusterCount(); // e.g., 16 * 16 * 24 = 6,144 clusters// ...for (size_t i = 0; i < lights.size(); ++i) { // N lights
+    for (int c = 0; c < count; ++c) {        // M clusters
+        // Performs 6 plane distance checks per cluster per light!
+
+Your light binning structure uses a brute-force approach. If your cluster grid parameters are set to the default dimensions (16 * 16 * 24 = 6,144 clusters) and an artist populates a map with 200 point lights, your CPU must execute 2,457,600 iteration frames per frame (200 × 6,144 × 2 passes) containing heavy vector dot products on the main rendering thread. This brute-force iteration approach drops the editor's framerate from a clean 120 FPS down to single digits the instant complex scenes are processed.
+* The Fix: Compute an explicit, localized AABB (Axis-Aligned Bounding Box) in cluster-space index limits for each individual light sphere. Test planes only against clusters that lie inside that light's true mathematical bounding footprint:
+
+// Calculate cluster index boundaries for the light sphereint minX = /* Calculate cluster X from light view-space position - radius */;int maxX = /* Calculate cluster X from light view-space position + radius */;// Clamp boundaries to grid limits, then loop only within those indices:for (int z = minZ; z <= maxZ; ++z) {
+    for (int y = minY; y <= maxY; ++y) {
+        for (int x = minX; x <= maxX; ++x) {
+            int c = grid.index(x, y, z);
+            // Perform plane testing strictly inside the pruned footprint!
+        }
+    }
+}
+
+
+------------------------------
+## 2. 🚨 Critical Downstream Memory & Bit-Width Overflow Hazards## Bug AV: Undefined Behavior / Silent Data Instability via Truncation in Index Emission
+
+* The File: ClusteredForward.cpp (source file 31)
+* The Bug: Look at how light indices are emitted and cast to a 16-bit storage array during your second parsing pass:
+
+R.indices[R.offsets[c] + emitted[c]] = uint16_t(i); // Truncates 64-bit size_t to 16-bit unsigned integer
+
+Your BinResult::indices vector is typed as an array of uint16_t handles. While your code tracks a hard maximum clip limit per cluster (maxPerCluster), it fails to track or limit the absolute upper capacity limits of your global entity database array (lights). If your engine loads a dense scene where total structural objects or runtime transient lights cross the integer capacity boundary (lights.size() > 65,335), casting the loop iterator (size_t i) down to uint16_t silently truncates higher-order bit blocks. The indices wrap around to zero, forcing your clusters to store pointers to the wrong lights. This causes light artifacts across your models.
+* The Fix: Upgrade your global light buffer index tracker maps to use native uint32_t storage arrays to eliminate integer truncation hazards:
+
+// Inside ClusteredForward.h BinResult struct:std::vector<uint32_t> indices; // Upgrade to full 32-bit width indices
+
+
+------------------------------
+## 3. 🪲 Coordinate Transformation & Mathematical Flaws## Bug AW: Inverse Depth Testing Failure in clusterOf Geometric Range Checks
+
+* The File: ClusteredForward.cpp (source file 31)
+* The Bug: Look closely at the depth evaluation conditional guard inside clusterOf:
+
+const glm::vec2& zr = grid.zRange[idx];if (pview.z < zr.x || pview.z > zr.y) continue; // -farK <= Pz <= -nearK
+
+Now trace back to where you instantiate those exact spatial boundaries inside your structural buildGrid factory loop:
+
+g.zRange[idx] = glm::vec2(-farK, -nearK);
+
+Standard camera projection spaces look down the negative Z-axis, meaning valid view-space points contain negative values (e.g., a point 50 units in front of the lens evaluates to Pz = -50.0f). Your assignment saves boundaries as negative fields (-farK is a large negative number like -1000.0f, -nearK is a small negative number like -0.1f).However, your validation guard logic inside clusterOf flips the comparison operators:
+
+if (pview.z < zr.x || pview.z > zr.y) // If Pz is less than -1000 or greater than -0.1
+
+While this check works for standard camera view arrangements, look at your primary culling loop inside binLights:
+
+const float radius = lightRadius(l); // Returns an absolute positive distance scalar (e.g., +15.0f)// ...if (signedDist(grid, c, pl, pview) < -radius) inside = false;
+
+Because you pass your light radius down as a negative threshold boundary (-radius), planes that look straight toward the camera screen (plane 5, the far boundary) use a positive normal direction vector. Shifting negative points breaks the signed distance comparison operators. This causes lights that cross your internal grid borders to drop out of the frustum entirely, making light sources flick on and off near chunk boundaries.
+* The Fix: Keep your plane calculations and distance operations consistently in the positive absolute depth space (+Z forward) throughout the entire pipeline. This avoids tracking negative directional orientations.
+
+------------------------------
+## Direct Feature Comparison Table: Forward+ Pipeline Metrics
+A comparison of your current CPU binning system against an optimized architecture:
+
+| Operational Metric Profile | Your Current Implementation | Hardened Implementation (Recommended) |
+|---|---|---|
+| Algorithmic Complexity | 🔴 O(N * M) (Brute-force loop checks every cluster). | 🟢 O(N * Localized AABB) (Only updates near-field clusters). |
+| Index Pool Stability | 🔴 Truncated 16-bit (Risk of indices wrapping past 65k). | 🟢 Locked 32-bit (Supports large entity databases). |
+| Z-Axis Boundary Reliability | ⚠️ Mismatched Sign Flags (Causes edge flickering). | 🟢 Unified Metric (Positive depth mapping avoids sign errors). |
+
+To continue stabilizing your engine's lighting and rendering architecture, let me know if you would like me to:
+
+* Provide a completely refactored version of ClusteredForward.cpp that implements localized AABB cluster pruning and fixes the 16-bit truncation bug.
+* Audit your GPU-side cluster parsing shaders next to ensure your lighting calculations line up with these buffer layouts.
+
+
+
+
+

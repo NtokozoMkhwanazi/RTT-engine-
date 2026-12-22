@@ -1,0 +1,742 @@
+In modern game engine architecture, what you are looking to build is called a Contextual Action Menu.
+You should implement this because it provides a massive workflow boost for artists and designers. Instead of forcing them to move their cursor all the way across a large monitor to click the "Delete" button in a far Details panel, they can instantly manipulate their layout straight from the viewport or outliner list.
+In ImGui, the safest and cleanest way to implement this is using ImGui::BeginPopupContextItem() or ImGui::BeginPopupContextWindow().
+Here is the engineering breakdown of why you should use this approach and a complete implementation template designed to fit cleanly inside your existing ui.cpp file.
+
+Why You Should Implement This Specific Patterns
+
+1. Prevents Item-ID Collisions: In a complex UI list, if you try to build right-click or left-click menus manually using simple mouse checks, clicking a menu on one entity will accidentally trigger actions on whatever entity is sitting right underneath it. BeginPopupContextItem creates an isolated mouse tracking bubble mapped strictly to the item rendered immediately before it.
+2. Cleaner, Scanner Layout: It allows you to completely strip redundant action buttons out of your main layout bars, keeping the core workspace cleaner.
+3. Consolidates Your Undo/Redo Pipeline: By housing entity duplication, deletion, and prefab instantiations inside localized context menu blocks, you ensure every layout mutation goes straight through your UndoRedo stack.
+
+Step-by-Step Implementation Template
+
+Let's look at how to hook this straight into your existing Outliner Pass and your 3D Viewport Canvas.
+
+1. Context Menus Inside Your Scene Outliner (ui.cpp)
+
+Your current outliner tracks entity entries inside a linear cache loop (entityCache.entries). We will attach a clean context menu straight to each item row.
+Find your outliner entry block inside ui.cpp and update it to introduce these options:
+cpp
+// Inside ui.cpp -> RenderOutlinerPanel loop:
+for (const auto& entry : entityCache.entries) {
+    if (!EntityManager::EntityExists(entry.id)) continue;
+
+    ImGui::PushID((int)entry.id);
+
+    // [Your existing code: InvisibleButton, selection background, icon, and text rendering lives here]
+    // ...
+
+    // ── THE CONTEXT ACTION MENU HOOK ──
+    // This looks for a right-click by default, but passing an explicit string id 
+    // ties it seamlessly to this exact entity's cache row slot.
+    if (ImGui::BeginPopupContextItem(("EntityActionMenu##" + std::to_string(entry.id)).c_str())) {
+        
+        // Display entity name as a descriptive, non-clickable header
+        ImGui::TextDisabled("%s Actions (ID: %u)", entry.name, entry.id);
+        ImGui::Separator();
+
+        if (ImGui::MenuItem(ICON_FA_COPY " Duplicate Actor", "Ctrl+D")) {
+            UndoRedo::RecordCreateStart(); // Hook into your Undo system
+            ecs::EntityID dup = EntityManager::DuplicateEntity(entry.id);
+            if (dup != ecs::INVALID_ENTITY_ID) {
+                selected = dup;
+                g_editor.uiState.selectedEntities = { dup };
+                entityCache.dirty = true;
+                EditorConsole::Log("Duplicated Actor via context menu.");
+            }
+        }
+
+        if (ImGui::MenuItem(ICON_FA_TRASH " Delete Actor", "Delete")) {
+            UndoRedo::RecordDeleteStart(entry.id); // Guard against accidental loss
+            EntityManager::DeleteEntity(entry.id);
+            if (selected == entry.id) {
+                selected = ecs::INVALID_ENTITY_ID;
+                g_editor.uiState.selectedEntities.clear();
+            }
+            entityCache.dirty = true;
+            EditorConsole::Log("Deleted Actor via context menu.");
+        }
+
+        ImGui::Separator();
+
+        // Advanced feature hooks matching your engine design spec
+        if (ImGui::MenuItem(ICON_FA_FILE_ZIPPER " Export Asset Prefab")) {
+            // Your existing Blueprint/Prefab serialization engine trigger
+            TriggerBlueprintExportPass(entry.id); 
+        }
+
+        if (ImGui::BeginMenu(ICON_FA_LAYER_GROUP " Move to Scene Layer")) {
+            for (int li = 0; li < 8; ++li) {
+                char layerLabel[32];
+                std::snprintf(layerLabel, sizeof(layerLabel), "Layer %d", li);
+                if (ImGui::MenuItem(layerLabel)) {
+                    // Update entity layer registry settings safely
+                    EntityManager::SetEntityLayer(entry.id, li);
+                    EditorConsole::Log("Moved actor to target layer slot.");
+                }
+            }
+            ImGui::EndMenu();
+        }
+
+        ImGui::EndPopup();
+    }
+
+    ImGui::PopID();
+}
+Use code with caution.
+
+2. Context Menus Floating Inside Your 3D Viewport
+
+To allow an artist to right-click empty space inside the 3D viewport canvas to rapidly spawn fresh primitive primitives or blueprint templates, use BeginPopupContextWindow right inside your viewport rendering scope.
+Find the end of your RenderViewport function inside ui.cpp and inject this menu block before the final panel closure:
+cpp
+// Inside ui.cpp -> RenderViewport:
+// Place this right after your gizmo drag interactions and selection checks
+
+if (UI::IsViewport3DHovered() && !GizmoRenderer::IsDragging()) {
+    // BeginPopupContextWindow flags ensure clicking on an existing open menu or 
+    // widget closes the prior instance cleanly, preventing double-activation crashes.
+    if (ImGui::BeginPopupContextWindow("ViewportSpawnMenu", ImGuiPopupFlags_MouseButtonRight)) {
+        
+        ImGui::TextDisabled(ICON_FA_CROSSHAIRS " Quick Spawn Actor");
+        ImGui::Separator();
+
+        // Calculate a safe coordinate vector directly in front of the camera to spawn the item
+        auto CalculateSpawnPos = [&]() -> glm::vec3 {
+            glm::vec3 spawnPos(0.0f);
+            if (auto* cam = g_editor.camera()) {
+                glm::vec3 forward = glm::normalize(cam->Target - cam->Position);
+                spawnPos = cam->Position + forward * 5.0f;
+                // Clamp to terrain heights natively to prevent item floating bugs
+                auto& wm = World::WorldManager::getInstance();
+                spawnPos.y = wm.getSurfaceHeightAt(spawnPos.x, spawnPos.z);
+            }
+            return spawnPos;
+        };
+
+        if (ImGui::BeginMenu(ICON_FA_CUBES " Spawn Primitive")) {
+            if (ImGui::MenuItem(ICON_FA_CUBE " Cube Component")) {
+                auto e = EntityManager::CreatePrimitive(ecs::MeshType::Cube);
+                if (e.isValid()) { t->position = CalculateSpawnPos(); editor.setSelectedEntity(e.id); entityCache.dirty = true; }
+            }
+            if (ImGui::MenuItem(ICON_FA_CIRCLE " Sphere Component")) {
+                auto e = EntityManager::CreatePrimitive(ecs::MeshType::Sphere);
+                if (e.isValid()) { t->position = CalculateSpawnPos(); editor.setSelectedEntity(e.id); entityCache.dirty = true; }
+            }
+            ImGui::EndMenu();
+        }
+
+        if (ImGui::MenuItem(ICON_FA_LIGHTBULB " Spawn Point Light")) {
+            auto e = EntityManager::CreateLight(CalculateSpawnPos());
+            if (e.isValid()) { editor.setSelectedEntity(e.id); entityCache.dirty = true; }
+        }
+
+        ImGui::Separator();
+        
+        // Quick Camera Focus shortcut option
+        if (ImGui::MenuItem(ICON_FA_CROSSHAIRS " Focus Camera on Selected", "F")) {
+            editor.uiState.focusSelectionOnSelect = true; // Trigger your manual viewport focus step
+        }
+
+        ImGui::EndPopup();
+    }
+}
+Use code with caution.
+
+Behavioral Tuning Summary
+
+• Item Context vs. Window Context: BeginPopupContextItem binds to whatever individual asset widget was created immediately before it. BeginPopupContextWindow checks for a click anywhere inside the entire generic panel area, but gracefully gives priority to your item menus if you click directly on an actor row.
+• API Safe Execution Boundaries: Because these context menus sit cleanly inside your ImGui frontend layouts, they observe your Cross-API Disabled guards completely. If you are running under OpenGL, any Vulkan-exclusive spawn components housed inside these items stay safely locked away, keeping your application safe from segmentation faults.
+Now that your Contextual Action Menus are integrated, would you like to review how to set up an Asset Drag-and-Drop system so artists can drag model filenames straight from the Content Browser and drop them directly onto the Viewport canvas to spawn items?
+To implement a robust, modern drag-and-drop workflow in your ImGui editor, you need two distinct components: the Source (the item being dragged, located in the Content Browser) and the Target (the drop area, which will be the 3D Viewport canvas).
+By using custom data payloads, we can easily pass asset path string markers across panels without any memory management overhead.
+
+Step 1: Configuring the Drag Source (Content Browser Asset Row)
+
+Find the loop inside your RenderAssetCategoryTree function (located inside ui.cpp) where you render individual files, and wrap your selectable or text item with an ImGui Drag Drop Source.
+cpp
+// Inside ui.cpp -> RenderAssetCategoryTree file row loop:
+for (size_t i = 0; i < catAssets.size(); ++i) {
+    const UI::AssetInfo* a = catAssets[i];
+    ImGui::PushID(("cb_drag_" + a->path).c_str());
+
+    // 1. Draw your asset label or thumbnail icon first
+    ImGui::TextColored(ImVec4(0.9f, 0.9f, 0.9f, 1.0f), "%s  %s", catIcon, a->displayName.c_str());
+    
+    // 2. Attach the Drag Source hook directly to the item row rendered above
+    // ImGuiDragDropFlags_SourceAllowNullID allows un-labeled items or basic images to safely act as origins
+    if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+        
+        // Designate a custom unique string identifier for your payload data type
+        // Pass the absolute file system path string over the interface bus channel
+        // Include the trailing null-terminator (+1) so reading strings on the target side is safe
+        ImGui::SetDragDropPayload("CB_ASSET_FBX_PATH", a->path.c_str(), a->path.size() + 1);
+        
+        // Renders a visual preview tooltip that tracks underneath the user's mouse cursor during the drag
+        ImGui::Text(ICON_FA_CUBE " Spawning: %s", a->displayName.c_str());
+        
+        ImGui::EndDragDropSource();
+    }
+
+    // Keep the standard click-to-select and manual spawn buttons intact underneath the source block
+    ImGui::SameLine(ImGui::GetContentRegionAvail().x - 140 * s);
+    if (ImGui::Button(btnLabel, ImVec2(140 * s, 0))) {
+        SpawnAssetAtCamera(a);
+    }
+    
+    ImGui::PopID();
+}
+Use code with caution.
+
+Step 2: Configuring the Drop Target (3D Viewport Canvas)
+
+Find the image or swapchain content region inside your RenderViewport function (located inside ui.cpp), right after the scene is drawn on screen, and append the Drag Drop Target collector logic.
+cpp
+// Inside ui.cpp -> RenderViewport:
+// Place this immediately after rendering your ImGui::Image() or active swapchain viewport panel bounds
+
+    // ... [Your existing viewport texture image rendering code lives here] ...
+    // ImGui::Image((void*)(intptr_t)viewportTexture, imgSize, imgUv0, imgUv1);
+
+    // ── THE VIEWPORT DROP TARGET INTERFACE ──
+    // Because the Image item occupies the full available content panel region,
+    // wrapping it immediately with a drop target lets artists drop files anywhere on the 3D scene
+    if (ImGui::BeginDragDropTarget()) {
+        
+        // Accept the custom payload identifier block we declared inside the source panel
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("CB_ASSET_FBX_PATH")) {
+            
+            // Extract the string pointer from the raw payload stream data buffer safely
+            const char* droppedFbxPath = (const char*)payload->Data;
+            
+            if (droppedFbxPath && std::filesystem::exists(droppedFbxPath)) {
+                
+                // 1. Convert the mouse positions into local viewport-space coordinates
+                ImVec2 mousePos = ImGui::GetIO().MousePos;
+                float localX = mousePos.x - imgScreenMin.x;
+                float localY = mousePos.y - imgScreenMin.y;
+                
+                // 2. Cast a 3D ray from the screen screen coordinate straight into the scene fabric
+                auto ray = GizmoRenderer::ScreenToWorldRay(localX, localY, view, projection, (int)imgSize.x, (int)imgSize.y);
+                
+                float hitDist = 0.0f;
+                glm::vec3 worldDropPosition(0.0f);
+                auto& wm = World::WorldManager::getInstance();
+                
+                // 3. Raycast against the terrain to find the exact ground coordinates where the item landed
+                if (wm.raycastTerrain(ray.first, ray.second, 2000.0f, hitDist, worldDropPosition)) {
+                    // Snap perfectly to the terrain matrix elevation height
+                    worldDropPosition.y = wm.getSurfaceHeightAt(worldDropPosition.x, worldDropPosition.z);
+                } else {
+                    // Fallback: If dropped out-of-bounds into the skybox, project a fixed depth in front of the camera
+                    glm::vec3 forward = glm::normalize(editor.camera()->Target - editor.camera()->Position);
+                    worldDropPosition = editor.camera()->Position + forward * 6.0f;
+                    worldDropPosition.y = wm.getSurfaceHeightAt(worldDropPosition.x, worldDropPosition.z);
+                }
+                
+                // 4. Instantiated the dropped asset model straight into the ECS registry
+                UndoRedo::RecordCreateStart(); // Support undo operations for the dropped asset
+                
+                // Detect whether the asset path belongs to a character pack template or standard prop asset
+                // (Using your ClassifyImportedNode or path identification string metrics)
+                ecs::Entity e = EntityManager::CreateModel(droppedFbxPath, worldDropPosition);
+                
+                if (e.isValid()) {
+                    editor.setSelectedEntity(e.id);
+                    editor.entityCache().dirty = true; // Refresh your Scene Outliner entries list
+                    
+                    std::string assetName = std::filesystem::path(droppedFbxPath).stem().string();
+                    EditorConsole::Log("[Workspace] Instantiated dropped asset model: " + assetName + " directly onto terrain coordinates.");
+                }
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
+Use code with caution.
+
+Technical Benefits of This Setup
+
+• Contextual Spawning: Instead of spawning assets blindly directly in front of the camera, assets are generated exactly where the user's cursor intersects the landscape grid mesh.
+• Cross-Panel Execution: ImGui safely transports the character payload across disparate window handles, preventing data racing or invalid thread accesses during the capture cycle.
+• API Safe: The target logic operates strictly inside your frontend UI loops, entirely safe from any uninitialized underlying OpenGL or Vulkan backend memory pointer mutations.
+Now that your Drag-and-Drop Spawning Template is ready for deployment, what additional interface or editor-side feature should we map out next?
+Yes, we can absolutely expand this architecture into a Generic Asynchronous Asset Streamer.
+To eliminate engine stalls entirely for any type of asset (e.g., world meshes, high-res PBR textures, animation clips, cubemaps, or complex blueprint prefabs), we must decouple the assets from their graphics handles entirely.
+By defining a unified AsynchronousAssetPayload variant structure and utilizing a centralized thread-safe cache registry, the engine can dynamically handle background loading requests for any asset type.
+Here is the complete template blueprint to implement a fully generic asset streaming framework.
+
+Step 1: The Unified CPU Asset Payload Capsule
+
+Create a file named AssetStreamingPayload.h. This module acts as the intermediate storage capsule. It holds the raw uncompressed data in system memory parsed by worker threads, remaining completely independent of graphics APIs (OpenGL/Vulkan) until the final main-thread upload.
+cpp
+#pragma once
+#include <string>
+#include <vector>
+#include <variant>
+#include <memory>
+
+// Forward declarations of your engine's parsed structures (GL/Vulkan free)
+struct CpuRawMesh { std::vector<float> verts; std::vector<uint32_t> indices; };
+struct CpuRawTexture { int width, height, channels; std::vector<unsigned char> pixels; };
+struct CpuRawAnimation { std::string name; std::vector<char> assimpCompressedBytes; };
+
+enum class GenericAssetKind { Mesh, Texture, Animation, Blueprint };
+
+struct AsynchronousAssetPayload {
+    std::string assetPath;
+    GenericAssetKind kind;
+
+    // A type-safe variant buffer container for storing any parsed asset data
+    std::variant<std::monostate, CpuRawMesh, CpuRawTexture, CpuRawAnimation> data;
+
+    bool isValid() const { return !std::holds_alternative<std::monostate>(data); }
+};
+Use code with caution.
+
+Step 2: The Thread-Safe Asset Streaming Manager
+
+Create a centralized AssetStreamer tracker class. This tracks ongoing background worker job tickets and aggregates finished items inside a thread-safe staging array.
+cpp
+#pragma once
+#include <mutex>
+#include <unordered_map>
+#include <queue>
+#include <atomic>
+#include <functional>
+#include "AssetStreamingPayload.h"
+#include "job_system.h" // Assuming JobSystem / JobHandle exist
+
+class AssetStreamer {
+public:
+    static AssetStreamer& Instance() {
+        static AssetStreamer instance;
+        return instance;
+    }
+
+    struct StreamTicket {
+        std::atomic<float> progress{ 0.0f };
+        std::atomic<bool>  isReady{ false };
+        std::atomic<bool>  hasFailed{ false };
+        std::shared_ptr<AsynchronousAssetPayload> payload;
+    };
+
+    // The single universal entry point to initiate background loading for ANY asset
+    std::shared_ptr<StreamTicket> RequestAssetStream(const std::string& path, GenericAssetKind kind) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        
+        // Return existing ticket if already in-flight to prevent duplicate disk reads
+        if (m_activeStreams.find(path) != m_activeStreams.end()) {
+            return m_activeStreams[path];
+        }
+
+        auto ticket = std::make_shared<StreamTicket>();
+        ticket->payload = std::make_shared<AsynchronousAssetPayload>();
+        ticket->payload->assetPath = path;
+        ticket->payload->kind = kind;
+        m_activeStreams[path] = ticket;
+
+        // Dispatch background processing tasks safely to background threads
+        g_editor.jobSystem().addJob([ticket, path, kind]() {
+            try {
+                ticket->progress.store(0.1f);
+                AsynchronousAssetPayload localPayload{ path, kind, std::monostate{} };
+
+                if (kind == GenericAssetKind::Mesh) {
+                    // Call your CPU-side file parsers (Assimp, etc.)
+                    // CpuRawMesh rawMesh = MeshParser::Load(path, [&](float p){ ticket->progress.store(0.1f + p*0.8f); });
+                    // localPayload.data = rawMesh;
+                } 
+                else if (kind == GenericAssetKind::Texture) {
+                    // Call your stbi texture file parsers
+                    // CpuRawTexture rawTex = TextureParser::Load(path);
+                    // localPayload.data = rawTex;
+                }
+                // Extend with animation/blueprint branches here as needed...
+
+                if (localPayload.isValid()) {
+                    *(ticket->payload) = std::move(localPayload);
+                    ticket->progress.store(1.0f);
+                    ticket->isReady.store(true);
+                    
+                    // Push to the ready queue for main-thread picking
+                    AssetStreamer::Instance().EnqueueCompletedPayload(ticket);
+                } else {
+                    ticket->hasFailed.store(true);
+                }
+            } catch (...) {
+                ticket->hasFailed.store(true);
+            }
+        }, 3); // Priority 3 allocation weight
+
+        return ticket;
+    }
+
+    void EnqueueCompletedPayload(std::shared_ptr<StreamTicket> ticket) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_completedQueue.push(ticket);
+    }
+
+    // Main-thread resolve loop hook
+    void ProcessMainThreadResolves(std::function<void(std::shared_ptr<AsynchronousAssetPayload>)> gpuUploadCallback) {
+        std::queue<std::shared_ptr<StreamTicket>> localQueue;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            while (!m_completedQueue.empty()) {
+                localQueue.push(m_completedQueue.front());
+                m_completedQueue.pop();
+            }
+        }
+
+        while (!localQueue.empty()) {
+            auto ticket = localQueue.front();
+            localQueue.pop();
+
+            // Fire off the main-thread GPU allocation callback securely
+            gpuUploadCallback(ticket->payload);
+
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_activeStreams.erase(ticket->payload->assetPath);
+        }
+    }
+
+private:
+    AssetStreamer() = default;
+    std::mutex m_mutex;
+    std::unordered_map<std::string, std::shared_ptr<StreamTicket>> m_activeStreams;
+    std::queue<std::shared_ptr<StreamTicket>> m_completedQueue;
+};
+Use code with caution.
+
+Step 3: Generic Asset Components & Viewport Overlay Integration
+
+To make this completely generic for any scene object, update your components layout so that any entity can declare a streaming ticket dependency.
+Add this layout structural block inside your ecs/components/Components.h configuration file:
+cpp
+namespace ecs {
+struct GenericStreamComponent {
+    std::string assetPath;
+    GenericAssetKind kind;
+    std::shared_ptr<AssetStreamer::StreamTicket> streamTicket;
+};
+} // namespace ecs
+Use code with caution.
+Update your RenderViewport script section inside your main loop to dynamically read any active stream payload type and render a matching overhead indicator pill cleanly:
+cpp
+// Inside ui.cpp -> RenderViewport:
+// Place this at the absolute tail of your viewport drawing commands pass
+void RenderUniversalStreamHUDOverlays(Editor::Editor& editor, const glm::mat4& viewProj, const ImRect& canvasRect) {
+    ecs::World& world = editor.world();
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    if (!drawList) return;
+
+    float viewW = canvasRect.Max.x - canvasRect.Min.x;
+    float viewH = canvasRect.Max.y - canvasRect.Min.y;
+
+    // Query ANY active streaming resource, regardless of object variant type
+    world.forEach<ecs::TransformComponent, ecs::GenericStreamComponent>([&](ecs::EntityID id, ecs::TransformComponent& transform, ecs::GenericStreamComponent& stream) {
+        glm::vec4 clipSpace = viewProj * glm::vec4(transform.position + glm::vec3(0.0f, 1.2f, 0.0f), 1.0f);
+        if (clipSpace.w <= 0.001f) return;
+
+        glm::vec3 ndc = glm::vec3(clipSpace) / clipSpace.w;
+        if (ndc.x < -1.0f || ndc.x > 1.0f || ndc.y < -1.0f || ndc.y > 1.0f) return;
+
+        ImVec2 screenPos;
+        screenPos.x = canvasRect.Min.x + (ndc.x * 0.5f + 0.5f) * viewW;
+        screenPos.y = canvasRect.Min.y + (1.0f - (ndc.y * 0.5f + 0.5f)) * viewH;
+
+        float timeClock = static_cast<float>(ImGui::GetTime());
+        float progress = stream.streamTicket->progress.load();
+        
+        // Dynamically tailor text based on what asset category is loading
+        const char* kindLabel = (stream.kind == GenericAssetKind::Mesh) ? "Mesh" :
+                                (stream.kind == GenericAssetKind::Texture) ? "Texture" : "Animation";
+        
+        char hudBuf[256];
+        std::snprintf(hudBuf, sizeof(hudBuf), "Loading %s [%.0f%%]", kindLabel, progress * 100.0f);
+
+        ImVec2 labelSize = ImGui::CalcTextSize(hudBuf);
+        ImVec2 boxMin(screenPos.x - labelSize.x * 0.5f - 8.0f, screenPos.y - 12.0f);
+        ImVec2 boxMax(screenPos.x + labelSize.x * 0.5f + 8.0f, screenPos.y + 12.0f);
+        
+        // Draw unified capsule indicator layout
+        drawList->AddRectFilled(boxMin, boxMax, IM_COL32(30, 30, 35, 220), 4.0f);
+        drawList->AddText(ImVec2(screenPos.x - labelSize.x * 0.5f, screenPos.y - labelSize.y * 0.5f), 
+                          IM_COL32(240, 240, 250, 255), hudBuf);
+    });
+}
+Use code with caution.
+
+Step 4: The Centralized Main Loop Drive System
+
+In your main engine loop (e.g., inside EditorApplication::update), drive the asynchronous processing tick. This ticks the resolver loop continuously, routing the loaded data to the correct RHI allocation targets based on the asset kind.
+cpp
+void EditorApplication::updateEnginePipelines() {
+    // 1. Process and tick standard gameplay updates...
+    
+    // 2. Drive the Generic Async Asset Streamer Resolve Loop
+    AssetStreamer::Instance().ProcessMainThreadResolves([&](std::shared_ptr<AsynchronousAssetPayload> payload) {
+        // ---- MAIN THREAD RESOLVE: GPU ALLOCATIONS RUN HERE ----
+        if (payload->kind == GenericAssetKind::Mesh) {
+            auto& rawMesh = std::get<CpuRawMesh>(payload->data);
+            // Upload vertex/index arrays to VRAM and configure your bindless buffers...
+            // Model* model = Model::CreateFromMemoryArrays(rawMesh.verts, rawMesh.indices);
+        } 
+        else if (payload->kind == GenericAssetKind::Texture) {
+            auto& rawTex = std::get<CpuRawTexture>(payload->data);
+            // Allocate VRAM texture slots and run glTexImage2D/vkCmdCopyBufferToImage safely
+            // GLuint texID = TextureProfiler::Instance().RegisterTextureFromMemory(rawTex);
+        }
+        
+        // Dynamically find associated entities awaiting this specific path asset and swap the proxy
+        UpdateActiveMeshComponentReferences(payload->assetPath);
+    });
+}
+Use code with caution.
+
+The Architectural Verdict
+
+By moving to this variant-driven payload structure, you achieve complete asset-loading decoupling.
+• Spawning objects, loading new level sub-chunks, compiling landscape splat textures, or hot-swapping materials can now be dispatched instantly to your background thread pool.
+• Your main graphics rendering timeline remains completely unhindered, avoiding any CPU stalls or frame drops across both low-end APUs and high-end desktop workstations.
+Now that your Universal Generic Asset Streamer template is fully defined, let me know if you would like to run a validation check on any other component system in your pipeline!
+To implement background loading for spawned objects without stalling your main graphics render thread, you need to offload the heavy CPU-bound disk I/O and file parsing (Assimp mesh decoding) onto your engine's JobSystem background worker thread pool.
+While the model is loading asynchronously on a background thread, the main thread will instantiate a placeholder proxy entity in the viewport displaying a localized 3D loading wheel, progress bar, or animated loading dots right above its world coordinates. Once the worker thread finishes parsing the file data, a thread-safe main-thread command will pass the raw CPU mesh arrays to the GPU, register the mesh handle, and instantly swap the loading proxy with the real fully-shaded 3D asset.
+Here is the complete template pattern across your ECS components, Background Worker, and Main Render Loop to achieve stutter-free asset streaming.
+
+Step 1: Create the Asynchronous Component Payload
+
+First, define a dedicated AssetStreamingComponent inside your ECS framework (ecs/components/Components.h) to track the life-cycle of background tasks, hold progress values, and store the thread-safe CPU data capsule until it is ready for the GPU upload phase.
+cpp
+#pragma once
+#include <string>
+#include <atomic>
+#include <memory>
+#include <glm/glm.hpp>
+#include "modelSystem/Model.h" // Assuming CPUModelData / AsyncModelHandle live here
+
+namespace ecs {
+
+struct AssetStreamingComponent {
+    std::string modelPath;
+    std::string assetName;
+    
+    // Thread-safe progress indicators updated by the worker thread
+    std::atomic<float> loadingProgress{ 0.0f }; // 0.0f to 1.0f
+    std::atomic<bool>  isLoadComplete{ false };
+    std::atomic<bool>  hasFailed{ false };
+    
+    // Shared state capsule mapping the CPU memory allocation
+    // Assuming your engine features Model::LoadAsync which returns an intermediate structure
+    Model::AsyncModelHandle backgroundJobHandle;
+    
+    // Staged animation context metadata if loading a skinned character asset
+    bool isSkinnedCharacter = false;
+    std::string clipsDirectory;
+    std::string initialMotionContext;
+};
+
+} // namespace ecs
+Use code with caution.
+
+Step 2: Update EntityManager to Spawn Streaming Proxies
+
+Instead of calling the blocking EntityManager::CreateModel on the main loop, we instantly spawn a proxy asset marked with our streaming flag. This populates your Scene Outliner immediately, giving the artist visual confirmation while leaving the engine completely fluid.
+cpp
+// Inside entity_manager.cpp:
+ecs::Entity EntityManager::CreateStreamingModelAsync(const std::string& fbxPath, const glm::vec3& position) {
+    ecs::World& world = g_editor.world();
+    
+    // 1. Create a baseline spatial entity instantly
+    ecs::Entity entity = world.createEntity();
+    
+    auto& transform = world.addComponent<ecs::TransformComponent>(entity);
+    transform.position = position;
+    transform.markDirty();
+    
+    // Add a baseline ModelComponent to act as our viewport reference
+    auto& modelComp = world.addComponent<ecs::ModelComponent>(entity);
+    modelComp.visible = true;
+    modelComp.isValidModel = false; // Mark as invalid/unallocated so the base pipeline skips it
+    
+    // 2. Attach the Async Streaming track component
+    auto& streamComp = world.addComponent<ecs::AssetStreamingComponent>(entity);
+    streamComp.modelPath = fbxPath;
+    streamComp.assetName = std::filesystem::path(fbxPath).stem().string();
+    streamComp.isLoadComplete.store(false);
+    streamComp.hasFailed.store(false);
+    streamComp.loadingProgress.store(0.0f);
+    
+    // 3. Dispatch the high-volume disk I/O and mesh parsing onto the JobSystem background workers
+    // Priority 3 ensures it registers below crucial engine frame ticks but above minor content indexing tasks
+    streamComp.backgroundJobHandle = g_editor.jobSystem().addJob([fbxPath, &streamComp]() {
+        // ---- BACKGROUND THREAD EXECUTION: STRICTLY GL-FREE ZONE ----
+        // This worker code can walk files and parse structural formats but must NEVER call OpenGL or Vulkan contexts.
+        try {
+            // Update step milestones during parsing to drive your viewport progress bars
+            streamComp.loadingProgress.store(0.15f);
+            
+            // Assuming Model::LoadAsync parses the FBX file into CPU RAM vectors via Assimp
+            // You pass a lambda tracking pointer if your loader supports sub-mesh progress updates
+            auto cpuStagedMesh = Model::ParseFBXStructureOnCPU(fbxPath, [&](float progress) {
+                streamComp.loadingProgress.store(0.15f + (progress * 0.70f));
+            });
+            
+            if (cpuStagedMesh.isValidPayload()) {
+                // Store the parsed memory blocks back into the handle wrapper
+                streamComp.backgroundJobHandle.assignStagedData(std::move(cpuStagedMesh));
+                streamComp.loadingProgress.store(1.0f);
+                streamComp.isLoadComplete.store(true); // Atomically signal the main thread
+            } else {
+                streamComp.hasFailed.store(true);
+            }
+        } catch (...) {
+            streamComp.hasFailed.store(true);
+        }
+    }, 3);
+
+    return entity;
+}
+Use code with caution.
+
+Step 3: Implement the Main-Thread Resolve System
+
+Every frame, before rendering the scene, the engine will query active streaming components. When a background thread sets isLoadComplete to true, the main thread safely performs the final GPU Buffer Upload (which must happen on the thread owning the graphics context) and swaps out the proxy.
+cpp
+// Inside your main engine update tick or specialized ECS system module:
+void ProcessAssetStreamingPipeline(ecs::World& world) {
+    std::vector<ecs::EntityID> entitiesToResolve;
+    
+    // Gather all completed streams
+    world.forEach<ecs::AssetStreamingComponent>([&](ecs::EntityID id, ecs::AssetStreamingComponent& stream) {
+        if (stream.isLoadComplete.load()) {
+            entitiesToResolve.push_back(id);
+        } else if (stream.hasFailed.load()) {
+            EditorConsole::Log("[Streaming] Failed to parse background asset file: " + stream.modelPath, 2);
+            // Handle cleanup of failed proxies here safely...
+        }
+    });
+    
+    // Resolve allocations on the main thread (Safe for GL / Vulkan allocation contexts)
+    for (ecs::EntityID id : entitiesToResolve) {
+        ecs::Entity entity{ id };
+        auto& stream = world.getComponent<ecs::AssetStreamingComponent>(entity);
+        
+        // 1. Pull the parsed data out of the completed background handle
+        auto cpuStagedData = stream.backgroundJobHandle.getMovableCPUData();
+        
+        // 2. Perform the rapid GPU Upload pass (Creates VBOs, IBOs, and configures descriptors)
+        std::string err;
+        Model* finalGpuModel = Model::CreateFromAsync(cpuStagedData, &err);
+        
+        if (finalGpuModel) {
+            // Register model natively inside your standard registry systems
+            ModelSystem::ModelHandle mh = ModelSystem::ModelRegistry::getInstance().registerModel(
+                finalGpuModel, stream.modelPath
+            );
+            
+            // 3. Update the permanent ModelComponent with the valid graphics allocations
+            auto& modelComp = world.getComponent<ecs::ModelComponent>(entity);
+            modelComp.setModelHandle(mh);
+            modelComp.visible = true;
+            modelComp.isValidModel = true; // Fully activates the asset for standard render passes
+            
+            // 4. Safely detach the tracking streaming component now that the asset is native
+            world.removeComponent<ecs::AssetStreamingComponent>(entity);
+            
+            g_editor.entityCache().dirty = true; // Refresh Scene Outliner overlays
+            EditorConsole::Log("[Streaming] Successfully streamed asset into viewport memory: " + stream.assetName);
+        } else {
+            EditorConsole::Log("[Streaming] Failed GPU buffer upload step: " + err, 2);
+        }
+    }
+}
+Use code with caution.
+
+Step 4: Render the Viewport Billboards & Progress Indicators
+
+To provide dynamic visual feedback, draw animated indicator markers over loading entities. We will project the 3D entity positions into 2D screen space and draw smooth ImGui tracking rings and dots directly over the viewport canvas.
+cpp
+// Inside ui.cpp -> RenderViewport:
+// Place this directly after rendering your main scene view image item, inside your draw-list scope
+void RenderViewportStreamingOverlays(Editor::Editor& editor, const glm::mat4& view, const glm::mat4& projection, const ImRect& canvasRect) {
+    ecs::World& world = editor.world();
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    if (!drawList) return;
+    
+    glm::mat4 vpMatrix = projection * view;
+    float viewW = canvasRect.Max.x - canvasRect.Min.x;
+    float viewH = canvasRect.Max.y - canvasRect.Min.y;
+    
+    // Cycle across all entities currently undergoing background parsing tasks
+    world.forEach<ecs::TransformComponent, ecs::AssetStreamingComponent>([&](ecs::EntityID id, ecs::TransformComponent& transform, ecs::AssetStreamingComponent& stream) {
+        // Project the 3D origin point of the loading proxy onto your 2D monitor grid
+        glm::vec4 clipSpace = vpMatrix * glm::vec4(transform.position + glm::vec3(0.0f, 1.0f, 0.0f), 1.0f); // Offset 1m up to float nicely
+        if (clipSpace.w <= 0.001f) return;
+        
+        glm::vec3 ndc = glm::vec3(clipSpace) / clipSpace.w;
+        if (ndc.x < -1.0f || ndc.x > 1.0f || ndc.y < -1.0f || ndc.y > 1.0f) return;
+        
+        ImVec2 screenPos;
+        screenPos.x = canvasRect.Min.x + (ndc.x * 0.5f + 0.5f) * viewW;
+        screenPos.y = canvasRect.Min.y + (1.0f - (ndc.y * 0.5f + 0.5f)) * viewH;
+        
+        // ── ANIMATED RESOLVING INDICATOR (IM_COL32 Per-Pixel Primitives) ──
+        float timeClock = static_cast<float>(ImGui::GetTime());
+        float progressFraction = stream.loadingProgress.load();
+        
+        // Animated loading dots string pattern ("Loading...", "Loading..", "Loading.")
+        int dotCount = static_cast<int>(timeClock * 2.5f) % 4;
+        std::string loadingText = "Streaming " + stream.assetName + std::string(dotCount, '.');
+        
+        // Draw a neat background pill banner behind the loading tracking metrics
+        ImVec2 labelSize = ImGui::CalcTextSize(loadingText.c_str());
+        ImVec2 boxMin(screenPos.x - labelSize.x * 0.5f - 12.0f, screenPos.y - 24.0f);
+        ImVec2 boxMax(screenPos.x + labelSize.x * 0.5f + 12.0f, screenPos.y + 14.0f);
+        drawList->AddRectFilled(boxMin, boxMax, IM_COL32(20, 20, 25, 200), 6.0f);
+        drawList->AddRect(boxMin, boxMax, IM_COL32(100, 100, 120, 120), 6.0f, 0, 1.0f);
+        
+        // Render text tracking descriptors
+        drawList->AddText(ImVec2(screenPos.x - labelSize.x * 0.5f, screenPos.y - 20.0f), 
+                          IM_COL32(220, 220, 240, 255), loadingText.c_str());
+        
+        // Draw an animated spinning ring helper using simple trigonometric steps
+        float ringRadius = 6.0f;
+        ImVec2 ringCenter(screenPos.x, screenPos.y + 4.0f);
+        float spinAngle = timeClock * 5.0f;
+        
+        // Draw the completion background ring line stride
+        drawList->AddCircle(ringCenter, ringRadius, IM_COL32(70, 70, 90, 255), 16, 2.0f);
+        // Draw the active spinning progress leader accent dot
+        ImVec2 indicatorDot(ringCenter.x + std::cos(spinAngle) * ringRadius, 
+                            ringCenter.y + std::sin(spinAngle) * ringRadius);
+        drawList->AddCircleFilled(indicatorDot, 2.0f, IM_COL32(50, 180, 255, 255));
+    });
+}
+Use code with caution.
+
+5. Hooking it Into Drag-and-Drop Spawning
+
+To activate this entire setup, adjust your drag-and-drop viewport spawn listener to map directly to your asynchronous loader function instead of the old blocking allocation routines.
+cpp
+// Inside ui.cpp -> RenderViewport Drag Drop Accept logic:
+if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("CB_ASSET_FBX_PATH")) {
+    const char* droppedFbxPath = (const char*)payload->Data;
+    if (droppedFbxPath && std::filesystem::exists(droppedFbxPath)) {
+        
+        glm::vec3 worldDropPosition = CalculateRayTerrainIntersection(editor);
+        
+        // CHOOSE SAFE STREAMING LOGIC OVER BLOCKING Disk PARSING
+        // Your main thread stays fully fluid while your background job system parses assets
+        EntityManager::CreateStreamingModelAsync(droppedFbxPath, worldDropPosition);
+        
+        EditorConsole::Log("[Workspace] Initiated background asset stream for file: " + std::string(droppedFbxPath));
+    }
+}
+Use code with caution.
+
+Architectural Verdict
+
+By moving to this streaming architecture, you ensure that loading massive multi-megabyte 3D environment models or dynamic props never induces a single millisecond of main-thread micro-stutter, keeping input capture and viewport updates running cleanly at target framerates on both your low-end APU setups and scaling up to advanced high-end graphics workstations.
+Now that your Background Asset Streaming framework is completely mapped out, let me know if you would like to look at implementing Asynchronous Asset Eviction to safely drop unused models out of GPU memory when vram allocations run tight!
+

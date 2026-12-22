@@ -1,0 +1,188 @@
+================================================================================
+ANIMATION SUBSYSTEM CRASH INVESTIGATION
+~60s SIGSEGV in MotionKDTree BuildWithSAHRecursive / FindBestSplit
+================================================================================
+
+PROJECT: Freebuff
+DATE: November 20, 2026
+STATUS: Physics fixes verified and complete. Pre-existing animation crash
+        persists. Requires animation team investigation.
+
+--------------------------------------------------------------------------------
+1. CRASH SUMMARY
+--------------------------------------------------------------------------------
+
+SYMPTOM: SIGSEGV (exit 139) occurring after ~60 seconds of runtime
+LOCATION: MotionKDTree::BuildWithSAHRecursive() / FindBestSplit()
+SUBSYSTEM: Animation / Motion Matching / KD-Tree construction
+SEPARATE FROM: Physics module fixes (all 8 quick.txt items verified)
+
+VERIFICATION: Editor runs 120+ seconds before crash; physics fixes
+               applied independently do not affect this crash timeline.
+
+--------------------------------------------------------------------------------
+2. ALREADY-FIXED AUDIT BUGS (forMotionMatching.txt BJ/BK/BL/BM)
+--------------------------------------------------------------------------------
+
+All 4 bugs from the pre-existing audit are confirmed fixed in codebase:
+
+BUG BJ: Zero-variance guard in FindBestSplit
+  File: motionMatching/MotionKDTree.cpp line 316-322
+  Fix: Added check `if (bounds.maxBounds[axis] - bounds.minBounds[axis] < 1e-4f)`
+       to skip axes with zero variance, preventing degenerate O(n) subtrees.
+
+BUG BK: std::fmod wrapping in CalculateDistance
+  File: motionMatching/MotionKDTree.cpp line 850-870
+  Fix: Angular feature (dim 3, moveAngle) wrapped into [-π, π] before scoring,
+       preventing two backward-pointing poses from scoring a full 2π circle.
+
+BUG BL: velocityExtractionDt = 1.0f/120.0f in MotionDatabase.cpp
+  File: motionMatching/MotionDatabase.cpp line 371-373
+  Fix: Proper time step (1/120s) used for root bone position interpolation
+       when extracting linear velocity, ensuring consistent velocity measurement.
+
+BUG BM: Smooth lock decay via releaseTimer in FootPlantingSystem.cpp
+  File: animationSystem/FootPlantingSystem.cpp
+  Fix: Lock decay controlled by `releaseTimer` instead of abrupt transitions,
+       preventing unstable feature values during state transitions.
+
+--------------------------------------------------------------------------------
+3. PERSISTING CRASH - REQUIRES INVESTIGATION
+--------------------------------------------------------------------------------
+
+Despite all 4 audit bugs being fixed, the ~60s SIGSEGV in
+BuildWithSAHRecursive/FindBestSplit persists. This is likely caused by
+data-dependent edge cases NOT covered by the audit bugs.
+
+POTENTIAL CAUSES (in order of likelihood):
+
+A] SAH Bin Degeneracy with Specific Pose Distributions
+  - The SAH binning may produce empty partitions for certain pose feature
+    distributions, causing recursive calls with invalid indices.
+  - Location: MotionKDTree.cpp:385-395 (empty split check)
+  - Fix needed: Verify leftCounts/rightCounts guard handles all edge cases.
+
+B] Feature Vector Size Mismatch
+  - NUM_FEATURES = 7 + 2*kTrajectorySteps = 7 + 2*4 = 11 features
+  - If poseData or feature vectors have unexpected sizes, GetFeatureVector()
+    could access out-of-bounds memory.
+  - Location: MotionKDTree.cpp:268-296 (ComputeBounds), line 337 (numBins usage)
+  - Fix needed: Add bounds checking / assertions on feature vector sizes.
+
+C] kMaxBuildDepth = 40 May Not Be Sufficient
+  - Recursive depth cap is 40, but with certain pose data patterns,
+    the tree could still build very deep or trigger pathological binning.
+  - Location: MotionKDTree.cpp:415-418 (depth >= kMaxBuildDepth check)
+  - Fix needed: Consider increasing to 50-60, or adding progress tracking.
+
+D] BinWidth Computation Division by Zero
+  - float binWidth = axisRange / numBins; where axisRange could be near zero
+    even after the `axisRange < 1e-6f` check, depending on float precision.
+  - Location: MotionKDTree.cpp:340-343
+  - Fix needed: Add epsilon guard: `float binWidth = axisRange / std::max(1, numBins);`
+
+E] Partition Recursion Without Progress Guard
+  - The code has a guard for "no progress split" (line 478-487), but there may
+    be other paths where both children are non-empty yet the split is degenerate.
+  - Location: MotionKDTree.cpp:478-492
+  - Fix needed: Add more robust progress tracking (e.g., count split iterations).
+
+F] Cache Locality Issues with Large poseData
+  - If poseData grows large (MAX_FRAMES = 800 per animation clip), the KD-tree
+    build may have cache-unfriendly access patterns triggering memory errors.
+  - Location: MotionKDTree.cpp:530-545 (BuildWithSAH recursive build)
+  - Fix needed: Profile memory access patterns, consider SoA optimizations.
+
+--------------------------------------------------------------------------------
+4. CODE LOCATIONS FOR ANIMATION TEAM REVIEW
+--------------------------------------------------------------------------------
+
+KEY FILES AND LINE NUMBERS:
+
+motionMatching/MotionKDTree.cpp:
+  - Line 268: ComputeBounds() - Initialize bounds from first primitive
+  - Line 298: FindBestSplit() - SAH-based split evaluation, axis loop
+  - Line 316: Zero-variance guard for axes 4,5 (foot-plant states) ✅ FIXED (BJ)
+  - Line 337: numBins = SAH_NUM_BINS = 12
+  - Line 340: binWidth = axisRange / numBins - potential division edge case
+  - Line 385: leftCounts/rightCounts evaluation - empty split guard
+  - Line 388-395: `if (leftCount == 0 || rightCount == 0) continue;` - guard present
+  - Line 398: BuildWithSAHRecursive() - recursive tree building entry point
+  - Line 415: `if (depth >= kMaxBuildDepth) bail to leaf` - depth cap = 40
+  - Line 430: `if (split.bestAxis < 0) make this a leaf` - no valid split found
+  - Line 444: actualBounds = ComputeBounds(indices) - recompute actual bounds
+  - Line 470: Partition indices based on splitValue
+  - Line 478: `if (leftIndices.empty() || rightIndices.empty() || ...)` - no-progress guard ✅
+  - Line 497: Recursive call to BuildWithSAHRecursive for left child
+  - Line 500: Recursive call to BuildWithSAHRecursive for right child
+  - Line 530: BinBounds bounds = ComputeBounds(indices) - bounds for recursive call
+  - Line 545: root = BuildWithSAHRecursive(indices, 0, maxLeafSize, bounds, numBins) - deep recursion
+
+motionMatching/MotionDatabase.cpp:
+  - Line 239: int numFrames = anim->duration * fps
+  - Line 244: const int MAX_FRAMES = 800 - frame extraction cap
+  - Line 270-272: pose.push_back loop - database population
+  - Line 371: const float velocityExtractionDt = 1.0f / 120.0f ✅ FIXED (BL)
+  - Line 372-373: glm::vec3 nextPos = rootBoneAnim->InterpolatePosition(time + dt)
+  - Line 489: const float velocityExtractionDt = 1.0f / 120.0f ✅ FIXED (BL) (second occurrence)
+
+motionMatching/MotionMatchingTypes.h:
+  - Line 72: static constexpr int NUM_FEATURES = 7 + 2 * kTrajectorySteps
+  - Line 71: kTrajectorySteps = 4 - future path points
+  - Line 48: struct MotionFeatures - 11 total features (7 + 2*4)
+
+--------------------------------------------------------------------------------
+5. DEBUGGING RECOMMENDATIONS
+--------------------------------------------------------------------------------
+
+1. Build with DEBUG enabled and run until crash
+   - Capture call stack at SIGSEGV
+   - Note the depth value and which recursive path was taken
+
+2. Add logging to FindBestSplit()
+   - Print axis, axisRange, numBins, binWidth for each iteration
+   - Log leftCount/rightCount at each bin boundary
+   - Track bestSplit.bestCost progression
+
+3. Add assertion checks in BuildWithSAHRecursive()
+   - Assert indices not empty before accessing indices[0]
+   - Assert depth < kMaxBuildDepth or log when hitting cap
+   - Assert left/right child counts are reasonable
+
+4. Profile memory usage
+   - Monitor poseData size growth across animation clips
+   - Check cache behavior during tree build
+   - Verify feature vector sizes match NUM_FEATURES
+
+5. Test with specific animation clips
+   - Identify which clips/poses trigger the ~60s timeout
+   - Try disabling SAH building (use BuildRecursive instead) to isolate
+   - Compare build times and crash behavior between SAH and recursive modes
+
+--------------------------------------------------------------------------------
+6. IMMEDIATE NEXT STEPS
+--------------------------------------------------------------------------------
+
+[ ] 1. Reproduce crash with debug symbols and capture full stack trace
+[ ] 2. Determine which animation clip/pose data triggers the ~60s timeout
+[ ] 3. Test with SAH disabled (BuildRecursive instead of BuildWithSAH) to
+       isolate whether the crash is SAH-specific or general KD-tree build
+[ ] 4. Add targeted assertions/logging at the code locations in section 4
+[ ] 5. If crash is SAH-specific: consider increasing kMaxBuildDepth or
+       adding more robust empty-partition guards
+[ ] 6. If crash is general: investigate feature vector size mismatches or
+       memory access patterns in large poseData sets
+
+--------------------------------------------------------------------------------
+7. CONTACT
+--------------------------------------------------------------------------------
+
+Animation Team: Investigate MotionKDTree::BuildWithSAHRecursive and
+                MotionKDTree::FindBestSplit in motionMatching/MotionKDTree.cpp
+
+Physics Team: All 8 quick.txt fixes verified complete; no further physics
+              changes needed for this issue
+
+--------------------------------------------------------------------------------
+END OF REPORT
+================================================================================

@@ -1,4 +1,6 @@
 #pragma once
+
+#include "AnimationProfileAnalyzer.h"
 #include <glad/glad.h>
 
 #include <glm/glm.hpp>
@@ -8,6 +10,7 @@
 #include <functional>
 #include <set>
 #include <memory>
+#include <cstdint>
 
 #include "Animation.h"
 #include "../shaderSystem/Shader.h"
@@ -49,10 +52,9 @@ public:
     float GetCurrentTime() const { return animatorTime; }
 
     void Update(float dt);
-    // Re-evaluate the skeleton hierarchy with the IK rotations/foot offsets
-    // just computed by UpdateFootIK, so the visual pose matches the IK solve
-    // in the SAME frame (no 1-frame lag).  Called by AnimatedCharacter
-    // after matcher->ApplyFootIK().
+    // Re-evaluate the skeleton hierarchy with the IK rotations just computed
+    // by UpdateFootIK, so the visual pose matches the IK solve in the SAME
+    // frame (no 1-frame lag). Called by AnimatedCharacter after UpdateFootIK.
     void RevalidateIK();
 
     // ---- PELVIS HEIGHT ADJUSTMENT (knee-bend fix) ----
@@ -68,6 +70,12 @@ public:
     // Set the model matrix used by the clean reference pass inside Update()
     // so CalculatePelvisAdjustment can transform bone positions to world space.
     void SetModelMatrix(const glm::mat4& mm) { latestModelMatrix = mm; }
+    // NOTE: UpdateFootIK is the single owner of leg IK (plant detection, lock
+    // state, pelvis drop, two-bone solve, foot tilt). Callers only set the
+    // model matrix, terrain, floor, world scale and ground speed.
+    // Clear the per-leg rest-damping history (call when a foot unlocks/swings)
+    // so the next plant does not blend from a stale solved rotation.
+    void ResetLegIKDamping(bool isLeftLeg);
     float getPelvisDropY() const { return currentPelvisDropY; }
     float getLeftLegReach()  const { return dynamicLeftLegLength;  }
     float getRightLegReach() const { return dynamicRightLegLength; }
@@ -95,10 +103,21 @@ public:
                                           // the knees ~30-50% bent and the legs sagging behind the body.
                                           // 15 locks in ~4 frames (knee bends in smoothly, no pop)
                                           // while staying well inside a stance.
-        float ankleFKWeight = 0.5f;       // Blend between FK ankle and IK ankle
-        float maxIKDistance = 0.2f;      // Tight ankle-offset budget (world m): the ankle translate must NOT visibly stretch the leg, so keep it small and let the knee (ikMinKneeClampDeg=20) + soft-extension damping do most of the planting; this only trims the residual.
-        float ankleOffsetMaxSpeed = 3.0f;  // m/s cap on ankle-translate rate; clamps the one-frame ankleOffset spike on motion transitions (visible ankle stretch) WITHOUT lagging real plants (which move ~0.5-1 m/s). At 0.2m budget a spike settles in ~4 frames; raise to soften/smear more, lower to sharpen.
         float footLockReleaseSpeed = 2.0f;
+        // ---- Plant / release thresholds (world metres, metres per frame) ----
+        // UpdateFootIK used to hard-code these inside the solver. They are
+        // guesses for a 1.8 m character at scale 0.7. Tune them live in the
+        // editor (Live Foot/Leg IK Tuning) per character height / scale.
+        float nearFloorAbove = 0.15f;     // max foot height above ground to plant
+        float nearFloorBelow = 0.10f;     // max foot depth below ground to plant
+        float plantSpeedMoving = 0.08f;   // per-frame foot move allowed while moving
+        float plantSpeedIdle = 0.05f;     // per-frame foot move allowed at standstill
+        float liftReleaseMoving = 0.12f;  // per-frame rise that lifts a locked foot while moving
+        float liftReleaseIdle = 0.08f;    // ... at standstill
+        float liftSpeedRelease = 0.25f;   // per-frame foot move that lifts a locked foot while moving
+        float pelvisReachFactor = 0.95f;  // pelvis starts sinking above this reach ratio
+        float overStrideReachFactor = 0.96f; // locked foot released above this leg reach ratio
+        float overStrideMargin = 0.02f;   // extra margin (m) before the over-stride release
         // Frames of SUSTAINED ground contact required before a foot is allowed
         // to lock. Kills the low-speed false-lock: a jog/crouch swing foot sits
         // within the nearFloor band and moves slowly (footSpeed < plant
@@ -149,6 +168,185 @@ public:
         bool restDampingEnabled = true;
     };
 
+    // =========================================================================
+    // FULL ANIMATION DEBUG / PROFILING (editor UI)
+    // =========================================================================
+    // Live telemetry for legs (hip -> knee -> ankle -> foot), hips/pelvis,
+    // spine/cervical stabilisation and arms/hands, plus per-stage timings.
+    struct LegDebugInfo {
+        bool valid = false;
+        bool locked = false;
+        float lockWeight = 0.0f;
+        int contactConfirm = 0;
+        glm::vec3 hipWorld{0.0f};
+        glm::vec3 kneeWorld{0.0f};
+        glm::vec3 ankleWorld{0.0f};
+        glm::vec3 targetWorld{0.0f};
+        glm::vec3 legAxis{0.0f, -1.0f, 0.0f}; // normalized hip -> ankle axis (world)
+        float thighLen = 0.0f;
+        float shinLen = 0.0f;
+        float totalLen = 0.0f;
+        float hipToTarget = 0.0f;
+        float reachRatio = 0.0f;        // hipToTarget / totalLen
+        float reachDeficit = 0.0f;      // metres past max reach (stretch driver)
+        float kneeDeg = 0.0f;           // rendered knee angle (180 = straight)
+        float kneeMinDeg = 999.0f;
+        float kneeMaxDeg = 0.0f;
+        float kneeDeltaDeg = 0.0f;      // per-frame change (jitter / oscillation)
+        float axisDeltaDeg = 0.0f;      // per-frame change of hue leg axis
+        float ankleDeltaM = 0.0f;       // per-frame rendered ankle movement
+        float thighIkDeg = 0.0f;        // solved thigh swing (IK)
+        float shinIkDeg = 0.0f;         // solved shin swing (IK)
+        float ankleOffsetModel = 0.0f;  // residual translate (model units)
+        float ankleOffsetWorldM = 0.0f; // residual translate (world metres)
+        float plantedErrorM = 0.0f;     // rendered ankle vs plant target
+        float footSpeedMps = 0.0f;      // rendered foot speed
+        float groundHeight = 0.0f;
+        bool solveOk = false;
+        bool reachClamped = false;
+        bool softLimited = false;
+        float solveD = 0.0f;
+        float solveMaxReach = 0.0f;
+        bool dampingActive = false;
+        float dampingFactor = 0.0f;
+        float dampingLagDeg = 0.0f;     // solved-vs-damped rotation lag
+        bool hitIKLimit = false;        // reached max reach or ankle budget this frame
+        // Accumulated counters (reset from UI).
+        int stretchFrames = 0;
+        int jitterFrames = 0;
+        int limitHitFrames = 0;
+        int solveCalls = 0;
+        float worstStretchM = 0.0f;
+        float worstKneeDeltaDeg = 0.0f;
+    };
+
+    struct ArmDebugInfo {
+        bool valid = false;
+        glm::vec3 shoulderWorld{0.0f};
+        glm::vec3 elbowWorld{0.0f};
+        glm::vec3 handWorld{0.0f};
+        float elbowDeg = 0.0f;          // 180 = straight
+        float elbowDeltaDeg = 0.0f;
+        float armReachRatio = 0.0f;     // shoulder->hand / (L1 + L2)
+        float handSpeedMps = 0.0f;
+        float handDeltaM = 0.0f;
+        float handAngularVelDeg = 0.0f;
+        float handJitterDeg = 0.0f;
+        int solveCalls = 0;
+    };
+
+    struct AnimationDebugProfile {
+        static constexpr int kHistorySize = 180;
+
+        // ---- stage timings (ms, last frame) ----
+        float updateMs = 0.0f;
+        float rawEvalMs = 0.0f;
+        float finalEvalMs = 0.0f;
+        float pelvisMs = 0.0f;
+        float revalidateMs = 0.0f;
+        float footIKMs = 0.0f;
+        float solveLegIKMs = 0.0f;
+        int   evalCalls = 0;
+        int   evalCacheHits = 0;
+        int   solveLegIKCalls = 0;
+        int   revalidateCalls = 0;
+        float dt = 0.0f;
+
+        // ---- general animation state ----
+        int boneCount = 0;
+        int activeLayers = 0;
+        float currentTime = 0.0f;
+        float rootMotionSpeed = 0.0f;
+        bool cacheValid = false;
+        bool cachingEnabled = false;
+        bool footIKEnabled = false;
+        bool nanDetected = false;
+        float characterHeightM = 0.0f;
+        float pelvisDropCap = 0.0f;
+
+        // ---- legs ----
+        LegDebugInfo leftLeg;
+        LegDebugInfo rightLeg;
+
+        // ---- hips / pelvis / spine / cervical ----
+        bool hipsValid = false;
+        glm::vec3 hipsWorld{0.0f};
+        float hipsHeightWorld = 0.0f;
+        float pelvisDropY = 0.0f;
+        float pelvisDropVel = 0.0f;
+        float pelvisDampingRate = 0.0f;
+        float pelvisDampingAlpha = 0.0f;
+        float hipsAngularVelDeg = 0.0f;
+        float hipsJitterM = 0.0f;
+        bool spineValid = false;
+        float spineBendDeg = 0.0f;
+        float spineAngularVelDeg = 0.0f;
+        float spineJitterDeg = 0.0f;
+        bool cervicalValid = false;
+        float cervicalBendDeg = 0.0f;
+        float cervicalAngularVelDeg = 0.0f;
+        float cervicalJitterDeg = 0.0f;
+        float restDampingStandstill = 0.0f;
+
+        // ---- arms / hands ----
+        ArmDebugInfo leftArm;
+        ArmDebugInfo rightArm;
+
+        // ---- rolling history for oscilloscope charts ----
+        float histKneeL[kHistorySize] = { 0.0f };
+        float histKneeR[kHistorySize] = { 0.0f };
+        float histReachL[kHistorySize] = { 0.0f };
+        float histReachR[kHistorySize] = { 0.0f };
+        float histAnkleOffsetL[kHistorySize] = { 0.0f };
+        float histAnkleOffsetR[kHistorySize] = { 0.0f };
+        float histPelvisDrop[kHistorySize] = { 0.0f };
+        float histSpineVel[kHistorySize] = { 0.0f };
+        float histCervicalVel[kHistorySize] = { 0.0f };
+        float histElbowL[kHistorySize] = { 0.0f };
+        float histElbowR[kHistorySize] = { 0.0f };
+        int histHead = 0;   // next write index
+        int histCount = 0;  // filled samples (<= kHistorySize)
+    };
+
+    struct AnimationBenchmarkResult {
+        int iterations = 0;
+        int boneCount = 0;
+        float evalAvgMs = 0.0f, evalMinMs = 0.0f, evalMaxMs = 0.0f;
+        float solveIKAvgMs = 0.0f, solveIKMinMs = 0.0f, solveIKMaxMs = 0.0f;
+        float revalidateAvgMs = 0.0f, revalidateMinMs = 0.0f, revalidateMaxMs = 0.0f;
+        float frameAvgMs = 0.0f, frameMinMs = 0.0f, frameMaxMs = 0.0f;
+        float updateAvgMs = 0.0f;
+        bool  valid = false;
+    };
+
+    const AnimationDebugProfile& GetDebugProfile() const { return debugProfile; }
+    void ResetDebugProfile();
+
+    // Height-scaled IK caps (character height in world metres). When unset (0),
+    // the configured values are used as-is (headless/unit-test default).
+    void SetCharacterHeight(float heightMeters);
+    float GetCharacterHeight() const { return characterHeightM; }
+    float GetHeightScale() const;
+    float GetPelvisDropCap() const;   // effective pelvis drop cap (world m)
+
+    // CSV profile recorder: keeps a rolling ring of the last ~60 s of samples.
+    int SaveProfileCSV(const std::string& path, float lastSeconds = 5.0f) const;
+    int GetProfileSampleCount() const;
+    float GetProfileBufferedSeconds() const;
+    // Copy samples in chronological order. lastSeconds <= 0 returns all.
+    std::vector<AnimationProfileSample> GetProfileSamples(float lastSeconds = -1.0f) const;
+
+    // Clear per-leg solver telemetry (reach clamp / ankle residual / damping)
+    // for a leg that is NOT solved this frame. Without it the debug profile and
+    // CSV keep reporting the last solve's reach_clamped/ankle residual while the
+    // foot is swinging or the pose is pure animation.
+    void ClearLegSolveTelemetry(bool isLeftLeg);
+    // Measures animated pose evaluation, two-bone leg IK and revalidation in
+    // isolation. Restores all live IK/cache state afterwards.
+    AnimationBenchmarkResult RunBenchmark(int iterations = 200);
+    // Refreshes the profile from the current final bone matrices.
+    void CaptureDebugProfile() const;
+
     void SetFootIKEnabled(bool enabled);
     void SetFootIKSettings(const FootIKSettings& settings);
     void SetFloorHeight(float height);
@@ -169,6 +367,12 @@ public:
                       int leftUpLeg = -1, int rightUpLeg = -1,
                       int leftLeg = -1, int rightLeg = -1);
     void UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMoving = false);  // isMoving disables foot lock
+    // Character ground speed (m/s) published by whoever drives the solve
+    // (MotionMatcher or UpdateFootIK). SolveLegIK's rest-state damping is only
+    // meant for a true standstill; without this it also filtered walk/jog
+    // solves, lagging the leg several frames behind a moving plant while the
+    // ankle offset (unfiltered) stretched to cover the gap.
+    void SetLegIKMotionSpeed(float metersPerSecond) { ikMotionSpeed = metersPerSecond; }
     // Dynamic leg reach metrics used by the MotionMatcher pelvis-damping pass
     // (Fix 2 from updated todo). Returns L1+L2 in model units for each leg.
     float GetLeftLegMaxReach() const;
@@ -204,6 +408,8 @@ public:
     bool IsRootPositionLocked() const { return lockRootPosition; }
 
     const std::vector<glm::mat4> &GetFinalBoneMatrices() const;
+    // Non-owning skeleton this animator was built from (debug/profiling only).
+    const Skeleton* GetSkeleton() const { return skeleton; }
 
     // =========================================================================
     // BONE MATRIX BUFFER (UBO/SSBO) - PREFERRED METHOD
@@ -429,7 +635,9 @@ public: // temporarily for debug purposes
     // in Update(). Saved so SolveLegIK can read stable joint positions without
     // the inverse-matrix reconstruction that introduced floating-point bleed.
     std::vector<glm::vec3> rawModelPositions;
-    std::vector<glm::vec3> ikOffsets;
+    std::vector<glm::vec3> ikOffsets;  // per-bone LOCAL-frame translate (applied under the
+                                       // bone's own rotation). SolveLegIK / MotionMatcher
+                                       // de-rotate their world deltas into this frame.
     std::vector<glm::mat4> ikRotations;  // per-bone LOCAL-frame knee-bend rotations (two-bone IK)
     // Per-bone ground-normal tilt quat (foot bones only; identity elsewhere).
     // Set in UpdateFootIK per planted foot; applied to the ankle ikXform so feet
@@ -441,8 +649,10 @@ public: // temporarily for debug purposes
     struct FootIKState {
         glm::vec3 lockedPosition{0.0f};
         glm::vec3 targetPosition{0.0f};
+        // Natural ankle-bone height above the floor at lock time (keeps the
+        // ankle from being snapped to ground height and stretching the leg).
+        float plantHeightOffset = 0.0f;
         glm::vec3 ankleOffset{0.0f};
-        glm::vec3 ankleOffsetSmoothed{0.0f}; // rate-limited ankle translate actually emitted to the bones (gated by FootIKSettings::ankleOffsetMaxSpeed)
         float lockWeight = 0.0f;  // 0 = fully unlocked, 1 = fully locked
         bool isLocked = false;
         float timeSinceLock = 0.0f;
@@ -457,6 +667,11 @@ public: // temporarily for debug purposes
     };
     FootIKState leftFootIK;
     FootIKState rightFootIK;
+    // Previous frame's RAW (no-IK, no-drop) foot world positions. Plant speed /
+    // lift detection must measure the animation pose, not the drawn IK pose.
+    glm::vec3 rawPrevFootWorldL{0.0f};
+    glm::vec3 rawPrevFootWorldR{0.0f};
+    bool rawPrevFootValid = false;
 
     // Kalman filter states for adaptive ground-normal smoothing (Fix 1)
     NormalKalmanState leftAnkleKalman;
@@ -533,6 +748,16 @@ private:
     // Last frame delta-time (sampled in Update). Exposed to SolveLegIK for
     // rest-state damping envelopes that are frame-rate independent.
     float lastDeltaTime = (1.0f / 120.0f);
+    // Ground speed (m/s) last published via SetLegIKMotionSpeed; gates the
+    // rest-state damping in SolveLegIK so it only runs at standstill.
+    float ikMotionSpeed = 0.0f;
+    // Rest-state damping history for SolveLegIK (per animator, not function
+    // static - statics would be shared across every character).
+    // mutable: SolveLegIK is const but has to advance this filter state.
+    mutable glm::quat dampedThighQuatL{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::quat dampedShinQuatL{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::quat dampedThighQuatR{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::quat dampedShinQuatR{1.0f, 0.0f, 0.0f, 0.0f};
     // Compute L1+L2 for each leg from the current animated bone positions.
     void CacheLegLengths();
 
@@ -542,6 +767,110 @@ private:
     glm::mat4 savedOldRightThighIk = glm::mat4(1.0f);
     glm::mat4 savedOldLeftShinIk   = glm::mat4(1.0f);
     glm::mat4 savedOldRightShinIk  = glm::mat4(1.0f);
+
+    // ---- Live debug profile state (mutable: SolveLegIK/Capture are const) ----
+    mutable AnimationDebugProfile debugProfile;
+    mutable uint64_t dbgFrameId = 0;
+    mutable uint64_t dbgPushedFrame = ~0ull;
+    mutable bool dbgSuppressCapture = false;
+    // Per-frame timing accumulators (reset in Update).
+    mutable double dbgRawEvalAccumMs = 0.0;
+    mutable double dbgFinalEvalAccumMs = 0.0;
+    mutable double dbgPelvisAccumMs = 0.0;
+    mutable double dbgRevalAccumMs = 0.0;
+    mutable double dbgFootIKAccumMs = 0.0;
+    mutable double dbgSolveLegAccumMs = 0.0;
+    mutable double dbgUpdateAccumMs = 0.0;
+    mutable int dbgEvalCalls = 0;
+    mutable int dbgEvalCacheHits = 0;
+    mutable int dbgSolveLegCalls = 0;
+    mutable int dbgRevalCalls = 0;
+    mutable float dbgLastPelvisRate = 0.0f;
+    mutable float dbgLastPelvisAlpha = 0.0f;
+    mutable float dbgLastStandstill = 0.0f;
+    // Cached diagnostic bone indices (-2 = not resolved yet, -1 = missing).
+    mutable int dbgIdxHips = -2, dbgIdxSpine = -2, dbgIdxChest = -2;
+    mutable int dbgIdxNeck = -2, dbgIdxHead = -2;
+    mutable int dbgIdxLArm = -2, dbgIdxLForearm = -2, dbgIdxLHand = -2;
+    mutable int dbgIdxRArm = -2, dbgIdxRForearm = -2, dbgIdxRHand = -2;
+    // Previous-frame state for jitter / velocity metrics.
+    mutable bool dbgHasPrevPose = false;
+    // Snapshot of the LAST captured pose of the previous frame. CaptureDebugProfile
+    // runs twice per frame (Update before the foot-IK pass, RevalidateIK after it);
+    // the delta/jitter metrics must compare final poses, so dbgPrev* is filled from
+    // this snapshot at the start of a new frame, not overwritten by the pre-IK capture.
+    mutable bool dbgLastPoseValid = false;
+    mutable bool dbgLastQuatValid = false;
+    mutable glm::vec3 dbgLastAnkleL{0.0f}, dbgLastAnkleR{0.0f};
+    mutable glm::vec3 dbgLastAxisL{0.0f, -1.0f, 0.0f}, dbgLastAxisR{0.0f, -1.0f, 0.0f};
+    mutable glm::vec3 dbgLastHips{0.0f};
+    mutable glm::vec3 dbgLastHandWorldL{0.0f}, dbgLastHandWorldR{0.0f};
+    mutable float dbgLastKneeL = 0.0f, dbgLastKneeR = 0.0f;
+    mutable float dbgLastElbowL = 0.0f, dbgLastElbowR = 0.0f;
+    mutable float dbgLastPelvisDrop = 0.0f;
+    mutable glm::quat dbgLastHipsQ{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::quat dbgLastSpineQ{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::quat dbgLastNeckQ{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::quat dbgLastHandQL{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::quat dbgLastHandQR{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::vec3 dbgPrevAnkleL{0.0f}, dbgPrevAnkleR{0.0f};
+    mutable glm::vec3 dbgPrevHips{0.0f};
+    mutable glm::vec3 dbgPrevAxisL{0.0f, -1.0f, 0.0f}, dbgPrevAxisR{0.0f, -1.0f, 0.0f};
+    mutable float dbgPrevKneeL = 0.0f, dbgPrevKneeR = 0.0f;
+    mutable float dbgPrevElbowL = 0.0f, dbgPrevElbowR = 0.0f;
+    mutable glm::quat dbgPrevHipsQ{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::quat dbgPrevSpineQ{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::quat dbgPrevNeckQ{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::quat dbgPrevHandQL{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable glm::quat dbgPrevHandQR{1.0f, 0.0f, 0.0f, 0.0f};
+    mutable bool dbgHasPrevQ = false;
+    mutable float dbgPrevPelvisDrop = 0.0f;
+    void ResolveDebugBoneIndices() const;
+
+    // ---- Profile recorder (rolling ring of per-frame samples) ----
+    struct ProfileSample {
+        float time = 0.0f;
+        float updateMs = 0.0f, rawEvalMs = 0.0f, pelvisMs = 0.0f, finalEvalMs = 0.0f;
+        float footIKMs = 0.0f, solveLegIKMs = 0.0f, revalidateMs = 0.0f;
+        int activeLayers = 0;
+        // Legs
+        bool lLocked = false, rLocked = false;
+        float lLockWeight = 0.0f, rLockWeight = 0.0f;
+        float lReachRatio = 0.0f, rReachRatio = 0.0f;
+        float lHipToTarget = 0.0f, rHipToTarget = 0.0f;
+        float lKneeDeg = 0.0f, rKneeDeg = 0.0f;
+        float lKneeDeltaDeg = 0.0f, rKneeDeltaDeg = 0.0f;
+        float lAxisDeltaDeg = 0.0f, rAxisDeltaDeg = 0.0f;
+        float lAnkleOffsetM = 0.0f, rAnkleOffsetM = 0.0f;
+        float lPlantedErrorM = 0.0f, rPlantedErrorM = 0.0f;
+        float lFootSpeedMps = 0.0f, rFootSpeedMps = 0.0f;
+        bool lReachClamped = false, rReachClamped = false;
+        bool lDampingActive = false, rDampingActive = false;
+        float lDampingFactor = 0.0f, rDampingFactor = 0.0f;
+        float lDampingLagDeg = 0.0f, rDampingLagDeg = 0.0f;
+        // Hips / spine / cervical
+        float pelvisDropY = 0.0f, pelvisDropVel = 0.0f;
+        float pelvisDampingRate = 0.0f, pelvisDampingAlpha = 0.0f;
+        float hipsAngularVelDeg = 0.0f, hipsJitterM = 0.0f;
+        float spineBendDeg = 0.0f, spineAngularVelDeg = 0.0f, spineJitterDeg = 0.0f;
+        float cervicalBendDeg = 0.0f, cervicalAngularVelDeg = 0.0f, cervicalJitterDeg = 0.0f;
+        // Arms / hands
+        float lElbowDeg = 0.0f, rElbowDeg = 0.0f;
+        float lArmReachRatio = 0.0f, rArmReachRatio = 0.0f;
+        float lHandSpeedMps = 0.0f, rHandSpeedMps = 0.0f;
+        float lHandJitterDeg = 0.0f, rHandJitterDeg = 0.0f;
+        bool nanDetected = false;
+    };
+    static constexpr int kProfileRingSize = 4096;
+    mutable std::vector<ProfileSample> profileRing;
+    mutable int profileRingHead = 0;
+    mutable int profileRingCount = 0;
+    mutable float profileClock = 0.0f;
+    // Character height (world metres) for height-scaled IK caps.
+    float characterHeightM = 0.0f;
+    // Rate-limited IK-limit warnings (per leg).
+    mutable double ikLimitWarnLastMsL = -1e9, ikLimitWarnLastMsR = -1e9;
+    mutable int ikLimitWarnCountL = 0, ikLimitWarnCountR = 0;
 
     void EvaluateNode(
         const AssimpNodeData &node,

@@ -1,0 +1,622 @@
+To bring your custom engine’s tools into touching distance of Unreal Engine’s AAA aesthetic, you need to transition from a functional mindset (just drawing the data) to a visual UX mindset (styling the viewport data as part of a coherent graphic design system).
+Below is a detailed implementation TODO list for your gizmos, followed by design architecture tips to make all your other editor tools (bounding boxes, grid lines, path splines, light frustums) look stunning.
+------------------------------
+## Part 1: Detailed TODO List for Your Gizmo Upgrade
+Here is the step-by-step roadmap to upgrade the code in your gizmo_renderer.cpp to a modern aesthetic.
+## 🔲 Step 1: Replace Line Buffers with Geometric Tube/Mesh Generators
+Instead of calculating raw lines in your Draw loop, replace them with simple, reusable mesh data.
+
+* Translate Handles: Replace the shaft with a thin, segmented Cylinder mesh (e.g., 6–8 radial segments). Replace the arrowhead line pairs with a clean Cone mesh.
+* Scale Handles: Keep the cylinder shaft, but swap the end lines for a true 3D Cube mesh.
+* Rotate Rings: Instead of a circle made of GL_LINES, generate a flat camera-facing ribbon mesh or a thin Torus. You can generate a flat ribbon by duplicating the ring vertex loop, pushing the second loop slightly outward along the plane's normal, and stitching them into a GL_TRIANGLE_STRIP.
+
+## 🔲 Step 2: Implement "Lit-Unlit Hybrid" Shaders
+A great gizmo reads clearly regardless of the background color because it utilizes subtle lighting.
+
+* Update your gizmoShaderProgram to include basic vertex normals.
+* In the fragment shader, calculate a simple N dot L (Lambertian) shading pass using a fake directional light locked to the camera's forward vector.
+* Mix this shaded color with a raw emissive flat color (e.g., 70% lit, 30% emissive flat color). This ensures the tool feels physically 3D while retaining its vibrant primary color tracking (Red/Green/Blue) even in dark scenes.
+
+## 🔲 Step 3: Implement Visual Feedback Smoothing (Lerped Hover States)
+Right now, your code immediately snaps color when an axis becomes active. Real AAA tools "glow" and breathe.
+
+* Introduce a per-axis float thicknessFactor[3] and float glowFactor[3] inside your persistent gizmo state.
+* Every frame in update(), check the activeAxis or hovered state. Instead of binary jumping, smoothly linear interpolate (Lerp) or ease those factors over time toward their target value (e.g., targeting 1.0 when idle, and 1.25 thickness + 1.5 glow when hovered).
+* Pass these values as uniforms into your shader to drive vertex displacement (fattening the cylinder) and fragment brightness.
+
+## 🔲 Step 4: Configure the Multi-Pass "X-Ray" Depth Setup
+To prevent the gizmo from feeling completely disconnected from your terrain world, implement an occluded rendering pass:
+
+   1. Pass 1 (Occluded): Set glDepthFunc(GL_GREATER);, disable depth writes (glDepthMask(GL_FALSE);), and enable blending. Render the gizmo geometry with a specialized shader variant that forces a highly desaturated, 30% opacity alpha-blended color.
+   2. Pass 2 (Visible): Set glDepthFunc(GL_LEQUAL); and enable depth writes. Render the gizmo with full brightness and PBR lighting.
+
+------------------------------
+## Part 2: Design Tips for Making Other Editor Tools Aesthetic
+If you want your entire editor viewport to look polished, you must apply consistent styling rules across all debugging and visualization systems.
+## 🎨 Tip 1: Enforce a Unified Core Design Palette
+Unreal feels elegant because its secondary visual lines use unified color theory. Do not use random raw primary colors for non-transform tools. Establish clear rules:
+
+* Selection Elements (Boxes/Borders): Use a brilliant, clean Gold/Amber (#FFD73C or similar). Your code actually already uses this for its viewport text pulse—extend this exact color to bounding box outlines!
+* Boundaries & Frustums (Camera lines, light paths): Use muted, slightly desaturated Teals and Cyans. They provide high contrast without causing visual fatigue.
+* UI Typography & Text Overlays: Keep text slightly dimmed or desaturated white (#DCDCDC) with an ultra-subtle dark drop-shadow or a semi-transparent black background capsule layout.
+
+## 👁️ Tip 2: Fade Tools Based on Camera Proximity and Screen Depth
+A common issue in custom engines is "line clutter," where a scene filled with collision wires turns into a chaotic spiderweb.
+
+* Distance Fading: Inside your vertex shaders for grid systems, path splines, or collision boxes, compute the distance from the vertex to the camera position uniform. Use a smoothstep function to softly fade the alpha channel to 0.0 as the tool gets further away.
+* Edge Softening: For custom tools like water bounds planes or area triggers, use the screen-space depth buffer to compare the scene's solid geometry depth with the tool's current fragment depth. If they are close, fade out the edge. This eliminates hard, jagged intersections when tools cut through your terrain mesh.
+
+## 📐 Tip 3: Turn Wireframes into "Glinting" Dashed Arrays or Billboards
+Raw wire bounding boxes look thin and pixelated.
+
+* Dashed Lines via Shaders: For selection boundaries, pass a texture coordinate along the length of your lines. In your fragment shader, apply a simple sin() or modulo wrapper to discard pixels periodically. A dashed outline immediately screams professional UI design.
+* Screen-Aligned Thick Outlines: If you draw standard selection outlines around meshes, do not draw their raw wireframes. Instead, render the selected object to a separate stencil buffer mask, apply an edge-detection filter (Sobel/Laplacian) in screen space, and overlay a thick, beautifully anti-aliased glowing silhouette directly onto your final viewport presentation texture.
+
+## 🕸️ Tip 4: Rethink the Viewport Grid Floor
+Your engine currently uses an infinite grid renderer. To make it look as clean as Unreal's:
+
+* Radial Alpha Falloff: Calculate the distance from the world grid center (or camera project point) inside the fragment shader. Apply a radial fade out so the grid dissolves into a soft vignette before reaching its visual limits. This masks aliased geometric horizon lines.
+* Sub-Grid Layering: Render two patterns within the same shader loop. Draw a faint, thick line every 10 meters, and razor-thin lines every 1 meter. Use a smooth alpha transition to fade out the 1-meter precision lines entirely as the camera pulls backward, avoiding fine-pattern pixel noise.
+
+To bring these concepts directly into your engine workspace, let me know:
+
+* What shading language you are using (GLSL version?)
+* Whether your current gizmoShaderProgram can already handle basic vertex attributes like normals and texture coordinates
+
+I can write out a modern GLSL shader pair customized for rendering aesthetic cylindrical lines or glowing x-ray effects.
+
+To make your tools visually match the professional standard of modern AAA engines, your shader infrastructure needs to support depth-aware fading, view-dependent cylindrical shading, and screen-space scale-independent thickness.
+Right now, your g_gizmoShaderProg in shader_manager.cpp is a completely flat, unlit shader with zero layout inputs. Because your gizmo_renderer.cpp sends its line data via a dynamially written VBO (layout(location=0) in vec3 aPos;), we can update the shader manager to dramatically change how those primitives look.
+Here is the exact code modification and implementation strategy for your shader_manager.cpp to upgrade your gizmos and general debugging tools to a premium AAA aesthetic.
+------------------------------
+## 🚀 Updated Shader Source Strings for shader_manager.cpp
+Replace the hardcoded gizmoVS and gizmoFS source text blocks inside your ShaderManager::InitShaders() function with the following production-grade GLSL code.
+This implementation adds a Hybrid Fake-Cylinder Lighting model, Fresnel rim lighting, and Screen-Space Depth X-Ray tracking using a fake normal generated on-the-fly inside the fragment shader if drawing lines, or using explicit models if you transition to true meshes later:
+
+    // ============================================================================
+    // AAA Aesthetic Gizmo Shader
+    // Features: Fake-Cylindrical Shading, Fresnel Bloom, & Cam-Distance Normalization
+    // ============================================================================
+    const char* gizmoVS = R"(
+#version 430 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal; // Optional for future 3D tube upgrades
+
+uniform mat4 uView;
+uniform mat4 uProjection;
+uniform mat4 uModel;
+
+out vec3 vFragPos;
+out vec3 vLocalPos;
+out vec3 vViewDir;
+
+void main() {
+    vec4 worldPos = uModel * vec4(aPos, 1.0);
+    vFragPos = worldPos.xyz;
+    vLocalPos = aPos; // Let the fragment shader know where along the line it is
+    
+    // Extract camera position from inverse view matrix
+    mat4 invView = inverse(uView);
+    vec3 camPos = invView[3].xyz;
+    vViewDir = normalize(camPos - worldPos.xyz);
+
+    gl_Position = uProjection * uView * worldPos;
+}
+)";
+    
+    const char* gizmoFS = R"(
+#version 430 core
+in vec3 vFragPos;
+in vec3 vLocalPos;
+in vec3 vViewDir;
+
+uniform vec3 uColor;
+uniform float uHoverGlow = 0.0;    // Driven by your UI lerp loop [0.0 = Default, 1.0 = Hovered]
+uniform bool uIsOccludedPass = false; // Is this the transparent behind-walls pass?
+
+out vec4 FragColor;
+
+void main() {
+    vec3 viewDir = normalize(vViewDir);
+    
+    // 1. Fake Cylindrical Highlights (Saves you from generating complex tube meshes right away)
+    // Generates a smooth, procedural pseudo-normal tracking the view vector 
+    // to give flat lines/strips immediate roundness.
+    vec3 fakeNormal = normalize(cross(viewDir, vec3(0.0, 1.0, 0.0)));
+    if(length(fakeNormal) < 0.1) fakeNormal = vec3(1.0, 0.0, 0.0);
+    
+    // Pseudo diffuse/specular highlight tracking a camera-locked headlight
+    float lightIntensity = max(dot(fakeNormal, viewDir), 0.0);
+    float pseudoSpec = pow(lightIntensity, 16.0);
+    
+    // 2. Fresnel Rim Lighting Effect
+    float fresnel = 1.0 - max(dot(fakeNormal, viewDir), 0.0);
+    fresnel = pow(fresnel, 3.0) * 0.4;
+
+    // 3. Dynamic Color Mixing & Emissive Bloom
+    // Hovered tools should slightly shift color temperature to look active and electric
+    vec3 coreColor = mix(uColor, uColor * 1.3 + vec3(0.15), uHoverGlow);
+    vec3 finalColor = coreColor * (0.6 + 0.4 * lightIntensity) + (pseudoSpec * 0.3) + (fresnel * coreColor);
+    
+    // Apply soft glow amplification when active
+    finalColor += (uHoverGlow * 0.25) * vec3(1.0);
+
+    // 4. X-Ray Transparency Control
+    if (uIsOccludedPass) {
+        // Obstructed geometry gets highly desaturated, thin, dashed/faded alpha presentation
+        float luminance = dot(finalColor, vec3(0.2126, 0.7152, 0.0722));
+        vec3 desaturatedColor = mix(vec3(luminance), uColor, 0.2);
+        
+        // Simple screen-space raster discard step to simulate an advanced AAA dashed asset line
+        if (mod(gl_FragCoord.x + gl_FragCoord.y, 8.0) > 3.0) {
+            discard; 
+        }
+        
+        FragColor = vec4(desaturatedColor, 0.35); // 35% Transparency behind objects
+    } else {
+        FragColor = vec4(finalColor, 1.0);
+    }
+}
+)";
+
+------------------------------
+## 🛠️ Multi-Pass Viewport Integration Protocol
+To activate the X-Ray depth occlusion features written into that fragment shader, update the section of your EditorApplication::renderSceneOnly (located in your editor_application.cpp) where GizmoRenderer::Draw is dispatched.
+Instead of wrapping the draw call in a single glDisable(GL_DEPTH_TEST), switch to a dual-pass layout:
+
+// ============================================================================// AAA Multi-Pass Gizmo Dispatch// ============================================================================
+glEnable(GL_DEPTH_TEST);
+glEnable(GL_BLEND);
+glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+glUseProgram(ShaderManager::GetGizmoShaderProgram());
+// Latch uniform handlesGLint occludedLoc = glGetUniformLocation(ShaderManager::GetGizmoShaderProgram(), "uIsOccludedPass");GLint hoverLoc = glGetUniformLocation(ShaderManager::GetGizmoShaderProgram(), "uHoverGlow");
+// Determine hover amplification value (lerped or tracked binary from editor state)float currentGlow = (g_editor.hoveredAxis() != GizmoRenderer::GizmoAxis::None) ? 1.0f : 0.0f;
+glUniform1f(hoverLoc, currentGlow);
+// ---- PASS 1: The X-Ray Occluded Pass (Render behind world terrain) ----
+glDepthFunc(GL_GREATER);     // Only draw pixels where something else is in front!
+glDepthMask(GL_FALSE);       // Do not write to depth buffer, preventing pipeline corruption
+glUniform1i(occludedLoc, 1); // Activate dashed/desaturated logic in shader
+GizmoRenderer::Draw(pos, 1.0f, rot, view, proj, ShaderManager::GetGizmoShaderProgram(), g_editor.gizmoType());
+// ---- PASS 2: The Canonical Foreground Pass (Render clear on top) ----
+glDepthFunc(GL_LEQUAL);      // Normal visibility
+glDepthMask(GL_TRUE);        // Write normally
+glUniform1i(occludedLoc, 0); // Solid PBR shading active
+GizmoRenderer::Draw(pos, 1.0f, rot, view, proj, ShaderManager::GetGizmoShaderProgram(), g_editor.gizmoType());
+
+glDisable(GL_BLEND);
+
+------------------------------
+## 🎨 Bonus: Shader Blueprints for Your Other Selection Tools
+To instantly upgrade your Bounding Boxes, Grid Floors, and Selection Fields to look exactly like Unreal, create these two simple shader pairs in your manager setup:
+## 1. The Unreal Selection Outline (Dashed Boundary Shader)
+When an entity is selected, don't draw flat solid lines. Use this fragment shader variant for your debug box drawer to produce a glowing dashed grid outline:
+
+#version 430 coreuniform vec3 uOutlineColor = vec3(1.0, 0.84, 0.24); // AAA Golden Yellow Selection Accentuniform float uEngineTime;out vec4 FragColor;
+void main() {
+    // Generate an animated dashed matrix along screen projection coordinates
+    float dashPattern = sin(gl_FragCoord.x * 0.2 + uEngineTime * 5.0) * cos(gl_FragCoord.y * 0.2 + uEngineTime * 5.0);
+    
+    if (dashPattern < 0.0) {
+        discard; // Creates a beautifully spaced, animated neon dash loop
+    }
+    
+    FragColor = vec4(uOutlineColor, 1.0);
+}
+
+## 2. The High-Fidelity Fading Grid Floor
+Your current grid line drawing mechanism can look messy at the horizon. Update your grid fragment pass with a Radial Proximity Falloff Envelope:
+
+#version 430 corein vec3 vWorldPos; // Fed by grid vertex positionsuniform vec3 uCameraWorldPos;out vec4 FragColor;
+void main() {
+    float gridLineSize = 0.05;
+    vec2 dynamicCoord = fract(vWorldPos.xz);
+    vec2 continuousGrid = smoothstep(0.5 - gridLineSize, 0.5, abs(dynamicCoord - 0.5));
+    float combinedLine = max(continuousGrid.x, continuousGrid.y);
+
+    // Compute absolute spatial distance to user's view camera
+    float viewDistance = length(vWorldPos - uCameraWorldPos);
+    
+    // Smoothly damp line presentation alpha down to 0 before it can cause pixel noise artifacts
+    float radialFalloff = smoothstep(180.0, 45.0, viewDistance); // Fades completely out at 180 meters
+
+    if (combinedLine < 0.1) discard;
+
+    vec3 elegantGridGray = vec3(0.22, 0.23, 0.26);
+    FragColor = vec4(elegantGridGray, combinedLine * radialFalloff * 0.6);
+}
+
+Would you like to build an explicit interpolator loop into your EditorApplication::update function to smoothly handle the timing curves for the gizmo hover animation updates, or do you need help setting up the uniform binds for uEngineTime and uCameraWorldPos?
+
+To achieve that ultra-smooth, responsive AAA feel where your gizmo axes softly breathe and expand when hovered rather than instantly snapping, we need to introduce continuous time-based interpolation.
+We will add a per-axis hover tracking array inside your persistent state, step it forward every frame using the delta time (dt), and stream those lerped values into your newly minted shader uniforms.
+Here is the implementation layout to integrate an exponentially smoothed interpolator loop directly into your workspace.
+------------------------------
+## Step 1: Update editor_state.h (or your persistent state container)
+You need to store the live current smooth factor alongside a target state for each axis (X, Y, and Z). Add this simple structure and array tracking inside your Editor::UIState block or wherever your editor state properties live:
+
+// Add this inside your Editor state or UI state structure:struct AxisInterpolator {
+    // Current smooth values sent directly to the fragment shaders [0.0 = completely idle, 1.0 = full glow/scale]
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    
+    // The animation easing speed constant. 
+    // 15.0f to 20.0f feels beautifully snappy yet organic (takes ~5-8 frames to fully settle)
+    const float approachSpeed = 18.0f; 
+};
+// Instanced tracking variable inside your persistent state structAxisInterpolator gizmoGlowValues;
+
+------------------------------
+## Step 2: Integrate the Easing Update inside EditorApplication::update
+Inside your EditorApplication::update(float dt) function (editor_application.cpp), we need to evaluate which axis is currently being highlighted by the engine's cursor hit-test, determine its binary targets (1.0 if active, 0.0 if dead), and smoothly step the interpolation tracking variables toward those targets using frame-rate independent easing math.
+Add this processing loop right after your input evaluation block:
+
+void EditorApplication::update(float dt) {
+    // ... [existing input tracking code] ...
+
+    // ============================================================================
+    // AAA Gizmo Visual Easing Loop
+    // ============================================================================
+    if (m_playController.isLoaded()) {
+        auto& interpolator = g_editor.uiState.gizmoGlowValues;
+        
+        // Query the live hovered axis state populated by your HitTest routines
+        GizmoRenderer::GizmoAxis currentHover = g_editor.hoveredAxis();
+        
+        // If the user is actively holding down and dragging an axis, maintain its 
+        // lock target regardless of whether the mouse has slipped off the geometric bounds.
+        if (GizmoRenderer::IsDragging()) {
+            currentHover = GizmoRenderer::GetDragAxis();
+        }
+
+        // Define our explicit, frame-accurate animation targets
+        float targetX = (currentHover == GizmoRenderer::GizmoAxis::X) ? 1.0f : 0.0f;
+        float targetY = (currentHover == GizmoRenderer::GizmoAxis::Y) ? 1.0f : 0.0f;
+        float targetZ = (currentHover == GizmoRenderer::GizmoAxis::Z) ? 1.0f : 0.0f;
+
+        // Exponential Decay Easing Loop: Current = Mix(Current, Target, 1.0 - Exp(-Speed * dt))
+        // This math guarantees identical animation speed at 30 FPS, 60 FPS, or 144+ FPS.
+        float interpolationFactor = 1.0f - std::exp(-interpolator.approachSpeed * dt);
+        
+        interpolator.x = glm::mix(interpolator.x, targetX, interpolationFactor);
+        interpolator.y = glm::mix(interpolator.y, targetY, interpolationFactor);
+        interpolator.z = glm::mix(interpolator.z, targetZ, interpolationFactor);
+        
+        // Tiny optimization backstop to snap values exactly to absolute rest positions
+        if (std::abs(interpolator.x - targetX) < 0.001f) interpolator.x = targetX;
+        if (std::abs(interpolator.y - targetY) < 0.001f) interpolator.y = targetY;
+        if (std::abs(interpolator.z - targetZ) < 0.001f) interpolator.z = targetZ;
+    }
+
+    // ... [rest of your original character update and twin sync pathways] ...
+}
+
+------------------------------
+## Step 3: Stream the Smooth Metrics into your Multi-Pass Rendering loop
+Now we need to update your EditorApplication::renderSceneOnly draw cycle so it passes the specific axis interpolator metrics directly down to the new uHoverGlow shader uniform we built in the previous step.
+Since your gizmo draws all three axes in a single batch sequence inside GizmoRenderer::Draw, we want to pass the interpolator parameters right before your geometric draw groups are pushed to the GPU pipeline.
+Modify the Gizmo Drawing block inside your EditorApplication::renderSceneOnly to hook up the single-pass variables like this:
+
+if (g_editor.showGizmo() && g_editor.gizmoType() != GizmoRenderer::GizmoType::None) {
+    // ... [transform / rotation matrix setups tracking your selected entity or prop] ...
+
+    GLuint gizmoShader = ShaderManager::GetGizmoShaderProgram();
+    glUseProgram(gizmoShader);
+
+    // Latch standard uniform descriptors
+    GLint occludedLoc  = glGetUniformLocation(gizmoShader, "uIsOccludedPass");
+    GLint hoverGlowLoc = glGetUniformLocation(gizmoShader, "uHoverGlow");
+    GLint colorLoc     = glGetUniformLocation(gizmoShader, "uColor");
+
+    // Grab our live eased value structures
+    const auto& glowValues = g_editor.uiState.gizmoGlowValues;
+
+    // Standard PBR/View matrices setup
+    ShaderManager::SetMat4(gizmoShader, "uView", view);
+    ShaderManager::SetMat4(gizmoShader, "uProjection", proj);
+
+    // Define the primary color definitions exactly mapping your original axis colors
+    glm::vec3 axisColors[3] = {
+        glm::vec3(0.85f, 0.25f, 0.22f), // X Axis Red
+        glm::vec3(0.22f, 0.80f, 0.25f), // Y Axis Green
+        glm::vec3(0.25f, 0.40f, 0.90f)  // Z Axis Blue
+    };
+    
+    float axisGlows[3] = { glowValues.x, glowValues.y, glowValues.z };
+
+    // Set up rendering states for the premium multi-pass blend layout
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    // ============================================================================
+    // DUAL-PASS PIPELINE ROUTINE
+    // ============================================================================
+    for (int pass = 0; pass < 2; ++pass) {
+        bool isOccludedPass = (pass == 0);
+        
+        // Pass configurations
+        glUniform1i(occludedLoc, isOccludedPass ? 1 : 0);
+        glDepthFunc(isOccludedPass ? GL_GREATER : GL_LEQUAL);
+        glDepthMask(isOccludedPass ? GL_FALSE : GL_TRUE);
+
+        // Instead of calling a massive single-shot Draw function that masks internal loops, 
+        // we pass the individual axis color configurations and current glow values to keep
+        // the shader perfectly synced per axis asset pass!
+        for (int a = 0; a < 3; ++a) {
+            // Update uniforms specifically for the axis segment being processed this iteration
+            glUniform1f(hoverGlowLoc, axisGlows[a]);
+            ShaderManager::SetVec3(gizmoShader, "uColor", axisColors[a]);
+
+            // Track specific single-axis drawing matrices
+            glm::mat4 axisSpecificModelMatrix = computeAxisTransformMatrix(pos, rot, a);
+            ShaderManager::SetMat4(gizmoShader, "uModel", axisSpecificModelMatrix);
+
+            // Execute the specific structural array draw command (lines or expanded mesh primitives)
+            GizmoRenderer::DrawAxisSegment(a, g_editor.gizmoType());
+        }
+    }
+
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LEQUAL);
+}
+
+This layout gives you complete control over individual axis presentation properties. The mathematical transition to exponential smoothing gives your viewport windows an ultra-premium, tactile weight immediately.
+To continue hardening this visual system, would you like to update your GizmoRenderer::Draw function so we can split it into modular per-axis drawing passes to properly support this individual shader streaming framework?
+
+To implement the individual shader streaming smoothly, we need to refactor how GizmoRenderer::Draw handles its internal vertex buffer submission.
+Currently, your Draw function generates line arrays for all three axes combined, packs them all sequentially into a single temporary dynamic OpenGL VBO, and submits them back-to-back. To allow our new interpolator loop to stream unique uHoverGlow values to each axis independently, we must isolate the generation and execution pass per axis.
+Here is the modular architectural refactor for gizmo_renderer.cpp and gizmo_renderer.h to split this pipeline up elegantly without losing any of your existing projection, line, arrow, ring, or scale-box calculation math.
+------------------------------
+## Step 1: Update the Header File (gizmo_renderer.h)
+Open gizmo_renderer.h and expose the isolated per-axis draw function signature within the GizmoRenderer namespace:
+
+namespace GizmoRenderer {
+// Keep your existing Draw signature for backward compatibility if needed:void Draw(const glm::vec3& position, float size, const glm::quat& rotation,
+          const glm::mat4& view, const glm::mat4& projection, GLuint gizmoShaderProgram,
+          GizmoType type);
+// ADD THIS: Modular single-axis rendering path to support interpolator streamingvoid DrawAxisSegment(int axisIdx, const glm::vec3& position, float size, const glm::quat& rotation,
+                     const glm::mat4& view, GLuint gizmoShaderProgram, GizmoType type);
+// ... [rest of your original hit testing/drag functions] ...
+}
+
+------------------------------
+## Step 2: Implement the Refactored Per-Axis Loop in gizmo_renderer.cpp
+Open your gizmo_renderer.cpp. We will extract your mathematical line-generation loop out into this dedicated function.
+This layout allocates a clean dynamic vertex array just for the requested index pass (0 for X, 1 for Y, 2 for Z), tracks your original fading algorithms based on screen alignment, and executes an isolated draw command:
+
+namespace GizmoRenderer {
+// ... [Keep your existing interaction/helper methods down below unchanged] ...
+void DrawAxisSegment(int axisIdx, const glm::vec3& position, float size, const glm::quat& rotation,
+                     const glm::mat4& view, GLuint gizmoShaderProgram, GizmoType type) {
+    
+    if (type == GizmoType::None) return;
+
+    GLint modelLoc = glGetUniformLocation(gizmoShaderProgram, "uModel");
+    GLint colorLoc = glGetUniformLocation(gizmoShaderProgram, "uColor");
+
+    // The model matrix is identity since lines are calculated in world space
+    glm::mat4 identity = glm::mat4(1.0f);
+    glUniformMatrix4fv(modelLoc, 1, GL_FALSE, &identity[0][0]);
+
+    const glm::mat4 rotMat = glm::toMat4(rotation);
+
+    // Per-axis definition structures tracking your original engine parameters
+    struct AxisDef {
+        glm::vec3 dir;
+        glm::vec3 baseColor;
+    };
+    const AxisDef axes[3] = {
+        { glm::vec3(1, 0, 0), glm::vec3(0.85f, 0.25f, 0.22f) }, // X
+        { glm::vec3(0, 1, 0), glm::vec3(0.22f, 0.80f, 0.25f) }, // Y
+        { glm::vec3(0, 0, 1), glm::vec3(0.25f, 0.40f, 0.90f) }, // Z
+    };
+
+    // Calculate perspective scaling factor so size matches the camera range bounds
+    const glm::vec3 camPos = glm::vec3(glm::inverse(view)[3]);
+    const float dist = glm::max(glm::distance(camPos, position), 1.0f);
+    const float distScale = glm::clamp(dist * 0.05f, 0.5f, 4.0f);
+    const float sizeS = size * distScale;
+    const float len = sizeS * 0.8f;
+
+    // Line compilation array for the isolated active axis
+    std::vector<float> axisVerts;
+
+    auto world = [&](const glm::vec3& local) -> glm::vec3 {
+        return position + glm::vec3(rotMat * glm::vec4(local, 1.0f));
+    };
+    
+    auto addLine = [&](const glm::vec3& a, const glm::vec3& b) {
+        const glm::vec3 wa = world(a);
+        const glm::vec3 wb = world(b);
+        axisVerts.insert(axisVerts.end(), { wa.x, wa.y, wa.z, wb.x, wb.y, wb.z });
+    };
+
+    // Run the specific geometric generation math tracking your axis indicator rules
+    const glm::vec3 d = axes[axisIdx].dir;
+    
+    // Compute cross vectors perpendicular to the selected translation/rotation plane
+    glm::vec3 p1 = (std::abs(d.y) < 0.9f)
+                       ? glm::normalize(glm::cross(d, glm::vec3(0, 1, 0)))
+                       : glm::normalize(glm::cross(d, glm::vec3(1, 0, 0)));
+    const glm::vec3 p2 = glm::cross(d, p1);
+
+    if (type == GizmoType::Rotate) {
+        // Generate the 48-segment rotation ring primitive pass
+        const int kRingSegments = 48;
+        glm::vec3 prev = (p1 * glm::cos(0.0f) + p2 * glm::sin(0.0f)) * len;
+        for (int i = 1; i <= kRingSegments; ++i) {
+            const float th = 2.0f * 3.14159265f * i / kRingSegments;
+            const glm::vec3 cur = (p1 * glm::cos(th) + p2 * glm::sin(th)) * len;
+            addLine(prev, cur);
+            prev = cur;
+        }
+    } else {
+        // Generate standard translation or scaling shafts
+        addLine(glm::vec3(0.0f), d * len);
+
+        if (type == GizmoType::Scale) {
+            // Generate standard scale box cube wire caps (12 edges)
+            const float s = sizeS * 0.12f;
+            glm::vec3 c[8];
+            for (int i = 0; i < 8; ++i) {
+                const float sx = (i & 1) ? s : -s;
+                const float sy = (i & 2) ? s : -s;
+                const float sz = (i & 4) ? s : -s;
+                c[i] = d * (len + sz) + p1 * sx + p2 * sy;
+            }
+            const int edges[12][2] = {
+                {0,1},{2,3},{4,5},{6,7},{0,2},{1,3},{4,6},{5,7},{0,4},{1,5},{2,6},{3,7}
+            };
+            for (const auto& e : edges) addLine(c[e[0]], c[e[1]]);
+        } else {
+            // Generate translation arrow head wire shapes
+            const float headLen = sizeS * 0.25f;
+            const float headW = sizeS * 0.09f;
+            const glm::vec3 tip = d * len;
+            const glm::vec3 base = d * (len - headLen);
+            addLine(tip, base + p1 * headW);
+            addLine(tip, base - p1 * headW);
+            addLine(tip, base + p2 * headW);
+            addLine(tip, base - p2 * headW);
+        }
+    }
+
+    if (axisVerts.empty()) return;
+
+    // Generate local immediate VAO buffers to dispatch lines to your GPU pipeline
+    GLuint vao, vbo;
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &vbo);
+    
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, axisVerts.size() * sizeof(float), axisVerts.data(), GL_STATIC_DRAW);
+    
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(0);
+
+    // Fade axes that point straight at/away from viewer ("looking down the pipe")
+    const glm::vec3 viewDir = (dist > 0.001f) ? glm::normalize(position - camPos) : glm::vec3(0, 0, -1);
+    const glm::vec3 worldAxis = glm::normalize(glm::vec3(rotMat * glm::vec4(axes[axisIdx].dir, 0.0f)));
+    const float align = glm::abs(glm::dot(worldAxis, viewDir));
+    const float dim = (align > 0.92f) ? 0.35f : 1.0f;
+
+    // Multiply structural brightness directly by alignment dim values
+    // NOTE: Base color updates are handled externally by uniform values in renderSceneOnly
+    GLint shaderColLoc = glGetUniformLocation(gizmoShaderProgram, "uColor");
+    glm::vec3 activeColorVec(0.0f);
+    glGetUniformfv(gizmoShaderProgram, shaderColLoc, &activeColorVec[0]);
+    glUniform3f(colorLoc, activeColorVec.r * dim, activeColorVec.g * dim, activeColorVec.b * dim);
+
+    // Draw the clean array line arrays
+    glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(axisVerts.size() / 3));
+
+    // Cleanup dynamic draw context objects cleanly
+    glBindVertexArray(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+}
+// Keep a clean wrapper for backward compatibility or if engine test scripts query the absolute draw routinevoid Draw(const glm::vec3& position, float size, const glm::quat& rotation,
+          const glm::mat4& view, const glm::mat4& projection, GLuint gizmoShaderProgram,
+          GizmoType type) {
+    
+    glUniformMatrix4fv(glGetUniformLocation(gizmoShaderProgram, "uView"), 1, GL_FALSE, &view[0][0]);
+    glUniformMatrix4fv(glGetUniformLocation(gizmoShaderProgram, "uProjection"), 1, GL_FALSE, &projection[0][0]);
+
+    for (int a = 0; a < 3; ++a) {
+        DrawAxisSegment(a, position, size, rotation, view, gizmoShaderProgram, type);
+    }
+}
+
+} // namespace GizmoRenderer
+
+------------------------------
+## Step 3: Connect It All Together in EditorApplication::renderSceneOnly
+Now, go to editor_application.cpp and update your renderSceneOnly function where the gizmo is drawn.
+We will feed the dual-pass layout (Occluded X-Ray vs Visible Foreground) and hook it up directly to the unique axis interpolator properties we created:
+
+// Replace your old gizmo rendering blocks inside renderSceneOnly with this completely unified streaming loop:if (g_editor.showGizmo() && g_editor.gizmoType() != GizmoRenderer::GizmoType::None) {
+    ecs::EntityID selected = EntityManager::ValidateOrClear(g_editor.selectedEntity());
+    glm::vec3 pos(0.0f);
+    glm::quat rot(1.0f, 0.0f, 0.0f, 0.0f);
+    bool validSelection = false;
+
+    // 1. Resolve transform tracking data mapping active entity or instanced prop selection
+    if (selected != ecs::INVALID_ENTITY_ID) {
+        ecs::TransformComponent* t = g_editor.world().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{selected});
+        if (t) {
+            pos = t->position;
+            rot = (g_editor.spaceType() == GizmoRenderer::SpaceType::World) ? glm::quat(1.0f, 0.0f, 0.0f, 0.0f) : glm::quat(t->rotation);
+            validSelection = true;
+        }
+    } else if (g_editor.hasSelectedPropInstance()) {
+        const auto& wr = getWorldRenderer();
+        const auto& inst = wr.propInstance(g_editor.selectedPropInstance());
+        pos = glm::vec3(inst.modelMatrix[3]);
+        glm::mat3 rBasis = glm::mat3(inst.modelMatrix);
+        rBasis[0] = glm::normalize(rBasis[0]); rBasis[1] = glm::normalize(rBasis[1]); rBasis[2] = glm::normalize(rBasis[2]);
+        rot = (g_editor.spaceType() == GizmoRenderer::SpaceType::World) ? glm::quat(1.0f, 0.0f, 0.0f, 0.0f) : glm::quat_cast(rBasis);
+        validSelection = true;
+    }
+
+    // 2. Stream parameters to individual axis drawing groups
+    if (validSelection && camera) {
+        GLuint gizmoShader = ShaderManager::GetGizmoShaderProgram();
+        glUseProgram(gizmoShader);
+
+        GLint occludedLoc  = glGetUniformLocation(gizmoShader, "uIsOccludedPass");
+        GLint hoverGlowLoc = glGetUniformLocation(gizmoShader, "uHoverGlow");
+        GLint colorLoc     = glGetUniformLocation(gizmoShader, "uColor");
+
+        ShaderManager::SetMat4(gizmoShader, "uView", view);
+        ShaderManager::SetMat4(gizmoShader, "uProjection", proj);
+
+        // Core base color palettes
+        glm::vec3 axisColors[3] = {
+            glm::vec3(0.85f, 0.25f, 0.22f), // X Axis Red
+            glm::vec3(0.22f, 0.80f, 0.25f), // Y Axis Green
+            glm::vec3(0.25f, 0.40f, 0.90f)  // Z Axis Blue
+        };
+
+        const auto& glowValues = g_editor.uiState.gizmoGlowValues;
+        float axisGlows[3] = { glowValues.x, glowValues.y, glowValues.z };
+
+        glEnable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+        // ============================================================================
+        // DUAL-PASS PIPELINE ROUTINE
+        // ============================================================================
+        for (int pass = 0; pass < 2; ++pass) {
+            bool isOccludedPass = (pass == 0);
+            
+            glUniform1i(occludedLoc, isOccludedPass ? 1 : 0);
+            glDepthFunc(isOccludedPass ? GL_GREATER : GL_LEQUAL);
+            glDepthMask(isOccludedPass ? GL_FALSE : GL_TRUE);
+
+            // Stream unique attributes and invoke draw segment per individual axis primitive array
+            for (int a = 0; a < 3; ++a) {
+                glUniform1f(hoverGlowLoc, axisGlows[a]);
+                ShaderManager::SetVec3(gizmoShader, "uColor", axisColors[a]);
+
+                GizmoRenderer::DrawAxisSegment(a, pos, 1.0f, rot, view, gizmoShader, g_editor.gizmoType());
+            }
+        }
+
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+        glDepthFunc(GL_LEQUAL);
+    }
+}
+
+With this architecture in place, your engine is now running a multi-pass, exponentially smoothed, glow-highlighted rendering loop for your transform widgets. Enjoy compiling your new AAA-styled editor systems!
+Let me know once you implement this structure:
+
+* Are the X-Ray occluded transparencies blending beautifully with your terrain?
+* Would you like to implement the radial fade boundaries or animated selection box dashes next?
+
+
+

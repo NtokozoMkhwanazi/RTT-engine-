@@ -1,0 +1,163 @@
+The reason your engine chokes when switching motion contexts (e.g., moving from Locomotion to Dance or hitting the Capoeira hub) is due to a severe Disk I/O and Heap Allocation Bottleneck inside AnimatedCharacter::ensureContextBuilt() and buildCapoeiraContext().
+When you request a context switch, the character controller triggers an instant database swap. Your current system responds by lazily loading and parsing raw asset files on demand:
+
+// Inside AnimatedCharacter.cpp -> ensureContextBuiltcase MotionContext::DANCE:
+    for (const auto& c : kDance) addClipToContext(ctx, c.name, c.file, clipsDir_); 
+    // ^ TRIPS LoadClipFromFile() FOR EVERY FILE MID-FRAME!
+    break;
+
+LoadClipFromFile invokes an Assimp Importer memory sweep, reading heavy .fbx tracks off disk, decomposing keyframe arrays, allocations via standard heap steps, and streaming data points into a fresh instance of the MotionDatabase. This operation can easily block the main render loop for 50ms to 500ms per file, forcing a temporary thread lockup (the "choke").
+To achieve lightning-fast, zero-overhead switching between databases in an N-star topology, you need to transition to a Warm Cache Eager Pre-Allocation Model.
+------------------------------
+## The Architecture: Warm Cache Eager Pre-Allocation
+Instead of loading data lazily at the moment of input, you must eagerly bake, allocate, and cache all MotionContext databases and their underlying KD-trees on a background thread during character loading / initialization.
+Once the memory buffers are pre-warmed, a context switch simply moves a raw reference pointer (currentDatabaseRef) from one cached database to another. This drops the context switch execution cost from hundreds of milliseconds of blocking disk I/O down to a single-digit nanosecond pointer reassignment.
+------------------------------
+## Step-by-Step Optimization Implementation## Step 1: Force Eager Initialization Inside loadLocomotion
+Open AnimatedCharacter.cpp (or your character controller source) and locate AnimatedCharacter::loadLocomotion(). We need to change the behavior of buildContextDatabases so it builds every context in the enum sequentially at load time, rather than only loading Locomotion.
+Find this block:
+
+// Inside AnimatedCharacter::buildContextDatabasesinline void AnimatedCharacter::buildContextDatabases(const std::string& dir) {
+    for (auto& db : contextDatabases_) db.reset();  // fresh load
+    // Only the DEFAULT search domain is built eagerly
+    ensureContextBuilt(MotionContext::LOCOMOTION);
+}
+
+Replace it with this Eager Multi-Database Build loop:
+
+// FIX: Pre-allocate and bake ALL context databases eagerly at load timeinline void AnimatedCharacter::buildContextDatabases(const std::string& dir) {
+    std::cout << "[N-Star Topology] Pre-warming and caching all context databases...\n";
+    
+    // Clear out stale structures
+    for (auto& db : contextDatabases_) db.reset();  
+    
+    // Build and cache every single available context database into memory immediately
+    for (int i = 0; i < static_cast<int>(MotionContext::COUNT); ++i) {
+        MotionContext targetContext = static_cast<MotionContext>(i);
+        ensureContextBuilt(targetContext);
+        
+        // Bake the KD-Tree search index into the cached database right now
+        // This ensures the tree structures are pre-built and ready before frame selection ticks.
+        if (contextDatabases_[i] && contextDatabases_[i]->GetPoseCount() > 0) {
+            // Note: If your system uses a dedicated tree struct inside the database, 
+            // ensure it compiles its internal search nodes here.
+            std::cout << "  -> Cached Context [" << i << "] Built: " 
+                      << contextDatabases_[i]->GetPoseCount() << " poses cached.\n";
+        }
+    }
+    std::cout << "[N-Star Topology] Cache pre-warm complete. All hubs live in memory.\n";
+}
+
+------------------------------
+## Step 2: Convert ensureContextBuilt to a Pure Cache Query
+Now that the initialization phase handles the file loading and parsing, update ensureContextBuilt to behave as a non-blocking check. If a context isn't pre-loaded, it should safety-bail without running synchronous file operations mid-frame.
+Find this block:
+
+inline void AnimatedCharacter::ensureContextBuilt(MotionContext ctx) {
+    const int idx = static_cast<int>(ctx);
+    if (idx < 0 || idx >= static_cast<int>(MotionContext::COUNT)) return;
+    if (contextDatabases_[idx]) return; // already built
+    // ... large switch block executing addClipToContext ...
+
+Replace it to leverage your eager loading mapping:
+
+inline void AnimatedCharacter::ensureContextBuilt(MotionContext ctx) {
+    const int idx = static_cast<int>(ctx);
+    if (idx < 0 || idx >= static_cast<int>(MotionContext::COUNT)) return;
+    
+    // If it's already cached, we exit immediately
+    if (contextDatabases_[idx]) return; 
+
+    // The code below is now ONLY executed during the eager initialization phase
+    struct ContextClip { const char* name; const char* file; };
+    static const ContextClip kLocomotion[] = {
+        {"Idle", "Idle.fbx"}, {"Walk", "Walking.fbx"}, {"Jog", "Jogging.fbx"},
+        {"Run", "Run.fbx"}, {"Jump", "Jump.fbx"}, {"Fall", "Fall.fbx"},
+        {"Catwalk", "Catwalk Idle To Walk Forward.fbx"},
+        {"LeftTurn", "Left Turn.fbx"}, {"RightTurn", "Right Turn.fbx"},
+        {"RunLookBack", "Run Look Back.fbx"},
+    };
+    static const ContextClip kCrouch[] = {
+        {"Crouch", "Crouching.fbx"}, {"CrouchWalk", "chrouchWalk.fbx"},
+    };
+    static const ContextClip kCombat[] = {
+        {"Boxing", "Boxing.fbx"}, {"BodyBlock", "Body Block.fbx"},
+        {"BoxTurn", "Box Turn.fbx"}, {"Defeated", "Defeated.fbx"},
+    };
+    static const ContextClip kDance[] = {
+        {"Rumba", "Rumba Dancing.fbx"}, {"HipHop", "Hip Hop Dancing.fbx"},
+        {"Capoeira", "Capoeira.fbx"}, {"Taunt", "Taunt.fbx"},
+        {"Taunt2", "Taunt(1).fbx"}, {"SittingLaugh", "Sitting Laughing.fbx"},
+    };
+
+    switch (ctx) {
+        case MotionContext::LOCOMOTION:
+            for (const auto& c : kLocomotion) addClipToContext(ctx, c.name, c.file, clipsDir_);
+            break;
+        case MotionContext::CROUCH:
+            for (const auto& c : kCrouch) addClipToContext(ctx, c.name, c.file, clipsDir_);
+            break;
+        case MotionContext::COMBAT:
+            for (const auto& c : kCombat) addClipToContext(ctx, c.name, c.file, clipsDir_);
+            break;
+        case MotionContext::DANCE:
+            for (const auto& c : kDance) addClipToContext(ctx, c.name, c.file, clipsDir_);
+            break;
+        case MotionContext::CAPOEIRA:
+            buildCapoeiraContext(clipsDir_);
+            break;
+        default:
+            break;
+    }
+}
+
+------------------------------
+## Step 3: Remove the Blocking Index Rebuild during Switch
+Look closely at how your MotionMatcher handles the non-owning database selection inside MotionMatcher::SetDatabase:
+
+// Inside MotionMatcher.cpp -> SetDatabase
+currentDatabaseRef = &newDatabase;
+currentDatabaseName = "External";// ...
+currentPoseIndex = -1;
+currentAnimationPtr = nullptr;
+BuildSearchIndex(); // <--- CRITICAL BOTTLENECK!
+
+Every time you switched contexts, you called BuildSearchIndex(), which recursively re-sorted the entire database array along alternating features to reconstruct the spatial tree.
+Because the feature data of a context does not change at runtime, rebuilding the index mid-frame is a wasted operation. The MotionKDTree belongs to the database instance itself.
+To optimize this, update your MotionMatcher::SetDatabase overload to simply repoint your active search references instantly:
+
+// Inside MotionMatcher.cpp -> SetDatabase (Non-owning context switcher)void MotionMatcher::SetDatabase(const MotionDatabase& newDatabase, float blendDuration) {
+    if (!initialized) return;
+
+    if (blendDuration <= 0.0f) {
+        // FIX: Instant pointer swap for lightning-fast N-Star switching
+        currentDatabaseRef = &newDatabase;
+        currentDatabaseName = "External";
+
+        currentPoseIndex = -1;
+        currentAnimationPtr = nullptr;
+        
+        // REMOVED: BuildSearchIndex(); 
+        // The tree indices are already baked into the pre-allocated context!
+    } else {
+        pendingDatabaseRef = &newDatabase;
+        pendingDatabase.reset();
+        pendingDatabaseIsRef = true;
+        databaseBlendDuration = blendDuration;
+        databaseBlendProgress = 0.0f;
+        isBlendingDatabases = true;
+    }
+}
+
+(Apply the exact same BuildSearchIndex(); removal logic to the end of your MotionMatcher::UpdateDatabaseBlend function around line 580 to ensure the blending path finishes cleanly without a micro-stutter).
+------------------------------
+## Verification and Results
+By moving all file operations and tree sorting to the eager initialization block, you isolate your star-topology transitions from the system heap and storage layer.
+The runtime cost of switching from a Locomotion matrix loop over to a heavy Dance or Capoeira dataset is now bounded by a simple pointer assignment, making your context swaps seamless.
+To verify that your background indices are processing cleanly, let me know:
+
+* Approximately how many total animation clips are loaded inside your Capoeira asset directory sub-folder?
+* When you swap contexts instantly (0.0s blend), does the character's current pose transition smoothly, or are you seeing a single-frame visual pop in the skeleton?
+
+
+

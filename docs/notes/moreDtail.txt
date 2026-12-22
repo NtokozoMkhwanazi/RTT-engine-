@@ -1,0 +1,413 @@
+To push your OpenGL terrain to AAA visual quality, focus on how materials interact at their boundaries and how light grazes micro-relief—these five techniques make the biggest visual leap beyond standard PBR splatting:
+
+1. Height-Based Texture Blending (Grass Growing Between Rocks)
+
+Right now, computeSplatWeights blends layers smoothly by weight, which makes grass look like semi-transparent green paint fading over rocks. Instead, bias each layer's weight by its height/roughness texture (uHeightLayers[i].r) so rocks poke through grass in the cracks:
+glsl
+vec4 heightBlend(vec4 weights, vec4 heights, float contrast) {
+    // Combine splat weight with the texture's actual bump height
+    vec4 h = weights + heights * weights;
+    float maxH = max(max(h.x, h.y), max(h.z, h.w)) - contrast; // e.g. contrast = 0.15
+    vec4 b = max(h - maxH, vec4(0.0));
+    return b / max(b.x + b.y + b.z + b.w, 1e-4);
+}
+Use code with caution.
+• Visual payoff: Dirt, sand, and grass naturally settle into the crevices between boulders instead of blurring across the top of them.
+
+2. Heightfield Ray-Marched Micro-Shadows (Grazing Sun Relief)
+
+Cascaded Shadow Maps (CSM) handle big mountains, but their texel resolution is too coarse to cast shadows from 20cm tessellated ridges or crags. Add a 6-step heightmap ray-march toward the sun (L) in terrain_splat.frag:
+glsl
+float terrainMicroShadow(vec3 worldPos, vec3 sunDir) {
+    if (sunDir.y <= 0.02) return 0.0; // sun below horizon
+    float shadow = 1.0;
+    float stepSize = 0.4; // 0.4m steps
+    vec3 rayPos = worldPos + vec3(0.0, 0.05, 0.0);
+    for (int i = 1; i <= 6; ++i) {
+        rayPos += sunDir * stepSize * float(i);
+        float terrainH = texture(uHeightMap, (rayPos.xz + 0.5) / uHeightMapSize).r;
+        float diff = terrainH - rayPos.y;
+        if (diff > 0.0) {
+            shadow = min(shadow, 1.0 - clamp(diff * 2.5, 0.0, 0.85));
+        }
+    }
+    return shadow;
+}
+Use code with caution.
+• Visual payoff: At sunrise or sunset (ToD sequencer), every ridge, gully, and footprint casts soft, razor-sharp shadows across the ground.
+
+3. Wet Shoreline & Slope-Masked Snow Accumulation
+
+Use uWaterLevel and N.y (surface upwardness) in terrain_splat.frag to drive physical material changes:
+• Wet Shorelines (height < uWaterLevel + 0.8): Darken albedo by 0.55x (wet porous stone/sand absorbs light) and drop roughness to 0.08 so waves and shorelines gleam with realistic specular highlights.
+• Directional Snow Accumulation: Multiply your snow layer weight by smoothstep(0.55, 0.80, N.y). Sheer cliff faces stay dark, jagged rock while flat ledges and gentle slopes accumulate thick snow.
+
+4. Macro Color Variation & Drifting Cloud Shadows
+
+Even with rotated UVs, large landscapes need low-frequency color variation every 100–300 meters so valleys and hillsides don't look uniformly tinted:
+• Macro Earth Tint: Multiply albedo by a smooth, very low-frequency noise (worldPos.xz * 0.005) shifting subtly between warm ochre, dry olive, and cool slate (mix(vec3(0.88, 0.92, 0.85), vec3(1.12, 1.05, 0.95), macroNoise)).
+• Moving Cloud Shadows: Multiply direct sun radiance (Lo) by a scrolling low-frequency noise (worldPos.xz * 0.003 + uTime * 0.01) clamped to [0.55, 1.0] so soft cloud shadows drift slowly across distant mountains.
+
+5. Talus / Sediment Deposition at Cliff Bases (CPU Heightmap Pass)
+
+When decoding or sculpting your heightmap on the CPU (Terrain.cpp), run a fast 2-pass thermal erosion / talus blur where steep slopes dump loose scree/gravel at their base:
+• Where slope exceeds 45°, erode slightly from the upper cell and deposit onto the lower neighbor.
+• Store that deposition amount in a secondary mask (or vertex attribute / RVT channel) to automatically paint loose scree and boulders at the foot of every cliff—matching real-world geology.
+Would you like to wire Height-Based Texture Blending + Micro-Shadows + Wet Shorelines directly into terrain_splat.frag, or focus next on scattering rocks/foliage (WorldObjectManager) to blend seamlessly with the sculpted terrain?
+To make scattered rocks, trees, and foliage look naturally rooted in your sculpted terrain (rather than placed randomly like pins on a cushion), drive their placement and shader blending from the exact same height, slope, and curvature rules your terrain shader uses.
+
+1. Rule-Based Ecological Placement (Slope, Altitude & Curvature)
+
+In WorldManager.cpp (when scattering or painting with your Foliage Brush), filter and weight every candidate (worldX, worldZ) using getHeightAt and getNormalAt:
+• Slope & Altitude Gating:
+	• Trees & Tall Bushes (TREE_PINE, BUSH): Only spawn where normal.y > 0.82 (slopes < 35°) and height > waterLevel + 1.5m. Trees growing sideways out of vertical cliffs immediately break realism.
+	• Boulders & Scree (ROCK_BOULDER, ROCK_STONE): Cluster heavily at cliff bases where normal.y transitions from steep (< 0.6) to flat (> 0.8), or in negative curvature gullies where rocks naturally tumble and settle.
+	• Grass & Flowers (GRASS_CLUSTER, FLOWER_PATCH): Density should mirror your terrain shader's Layer 0 (Grass) weight—thickest in flat, moist lowlands (normal.y > 0.88) and thinning out to zero on steep rock faces.
+
+2. Surface Alignment & Ground Embedding (Stop "Floating Corners")
+
+A common issue on steep or curved terrain is one corner of a boulder or tree root hanging in mid-air because its pivot sits at the center point (x, y, z):
+• Embed into the Ground: Sink rocks and tree trunks slightly into the terrain along the surface normal (position -= normal * (boundingRadius * 0.15f)).
+• Partial Normal Alignment:
+	• Rocks & Grass: Align 70%–100% to the terrain's getNormalAt(x, z) so boulders sit flush against hillsides and grass blades follow the slope.
+	• Trees: Align only 10%–15% to getNormalAt(x, z) (trees grow upward toward sunlight, not perpendicular to a 30° hill), relying on root embedding to cover the uphill/downhill slope gap.
+
+3. Organic Clustering (Poisson-Disk + Noise Clumping)
+
+Uniform random rand() scatter looks artificial because real vegetation grows in clumps around nurse trees and water pockets:
+• Two-Stage Scatter:
+	1. Generate seed/parent points using low-frequency noise (only spawning where perlin(x * 0.02, z * 0.02) > 0.35).
+	2. Spawn clusters around each seed point (1 large hero boulder surrounded by 3–5 smaller ROCK_STONE pieces; 1 tall tree surrounded by BUSH and GRASS_CLUSTER rings), enforcing a minimum radius (Poisson-disk spacing) so meshes never intersect awkwardly.
+
+4. Shader-Level Ground Contact & Wind Coherence
+
+To visually lock instanced foliage and rocks into your terrain_splat ground:
+• Bottom-Up Terrain Color Bleeding (Grass/Plants): In your instanced foliage shader (SimpleWorldRenderer), sample the terrain's base color (or pass the ground tint at the instance's (x, z)) and blend it into the bottom 25% of the grass blades (uv.y or local vertex y). That eliminates the harsh dark seam where grass meets the ground.
+• Contact AO Skirt / Root Darkening: Multiply vertex ambient occlusion by smoothstep(0.0, 0.35, localY) near the base of trees, rocks, and grass tufts so they cast soft contact grounding onto the terrain even beyond CSM shadow distance.
+• World-Space Gust Waves: Drive windSway using sin(worldPos.x * 0.15 + worldPos.z * 0.1 + uTime * 2.0) rather than per-instance phase so wind ripples across your grass fields in visible waves.
+
+5. Keep Colliders Smart for Gameplay
+
+In WorldObjectManager::registerStaticCollider:
+• Skip small scatter: Keep GRASS_CLUSTER, FLOWER_PATCH, BUSH, and small ROCK_STONE (radius < 0.35m) collider-free so your character's FootPlantingSystem steps smoothly over pebbles without snagging on invisible boxes.
+• Collider-enable hero props: Register static BOX or CAPSULE colliders only for TREE_* trunks and ROCK_BOULDER / ROCK_CLIFF instances so both your player capsule and dynamic physics props collide cleanly with major obstacles.
+Would you like to share VegetationSystem.cpp or SimpleWorldRenderer.cpp so we can implement slope/curvature ecological placement + ground embedding + grass base color blending directly in your scatter pipeline?
+VegetationSystem.cpp and SimpleWorldRenderer.cpp reveal four specific bugs that explain why scattered rocks/foliage float, spawn at y = 0, or pop in/out awkwardly:
+
+1. Bugs Found in VegetationSystem.cpp
+
+1. Plant Height Bug (generateForChunk lines 242–248):cpp
+float hx = pos.x / heightmapSize; // <-- WRONG! Divides world meters by 4096, collapsing everything to texel 0!
+Use code with caution.
+While trees and rocks use terrain::sampleHeightBilinear(heights.data(), heightmapSize, pos.x, pos.z), plants (grass, flowers, bushes) still have the old pos.x / heightmapSize bug—so every single grass cluster and flower spawns at heights[0] (underneath hills or floating in the air)!
+2. Pebble Height Bug (generateForChunk line 214):
+pos.y = 0.0f;—pebbles never query terrain::sampleHeightBilinear at all!
+3. No Ground Embedding (Floating Corners on Slopes):
+Trees, rocks, and plants are placed at exact pos.y with zero vertical sink, so on sloped terrain half the rock base or tree root hovers in mid-air.
+4. No Organic Clumping Noise:
+Trees and plants use uniform posDist(0, chunkSize) across the entire chunk instead of clustering in natural groves/meadows.
+
+2. Bugs Found in SimpleWorldRenderer.cpp
+
+1. Hardcoded 5.0f Bounding Sphere in Frustum Culling (render line 404):cpp
+if (m_frustumCulling && !culler.isSphereInFrustum(pos, 5.0f)) continue;
+Use code with caution.
+Your trees are 75m tall (referenceHeight = 75.0f), so a 5.0m culling sphere causes tall trees to vanish abruptly whenever their base leaves the bottom of the screen! Use the model's actual scaled bounding radius (glm::length(model->GetBoundingBox().Extent()) * instanceScale).
+2. No Slope Alignment on addInstance:
+addInstance only applies rotateY, leaving rocks and grass perfectly vertical even on 30° hillsides.
+
+Complete Drop-In Upgrades
+
+
+A. Upgraded VegetationSystem::generateForChunk (VegetationSystem.cpp)
+
+Replaces lines 155–275 of VegetationSystem.cpp with:
+• Proper sampleHeightBilinear for all 4 categories (trees, rocks, pebbles, and plants).
+• Value-noise grove/meadow clumping so trees and grass form natural clusters with open clearings instead of uniform noise.
+• Ground embedding (pos.y -= sink) so rocks and tree trunks sit firmly rooted in slopes.
+• Cliff-base boulder clustering (rocks cluster near steeper slopes slope > 0.25f).
+cpp
+// Smooth 2D value noise helper for organic grove/meadow clustering
+static float vegHash2D(float x, float z) {
+    float h = std::sin(x * 127.1f + z * 311.7f) * 43758.5453123f;
+    return h - std::floor(h);
+}
+
+static float vegValueNoise(float x, float z) {
+    float ix = std::floor(x), iz = std::floor(z);
+    float fx = x - ix,        fz = z - iz;
+    float ux = fx * fx * (3.0f - 2.0f * fx);
+    float uz = fz * fz * (3.0f - 2.0f * fz);
+    float a = vegHash2D(ix, iz);
+    float b = vegHash2D(ix + 1.0f, iz);
+    float c = vegHash2D(ix, iz + 1.0f);
+    float d = vegHash2D(ix + 1.0f, iz + 1.0f);
+    return (a + (b - a) * ux) + (c - a) * uz + (a - b - c + d) * ux * uz;
+}
+
+void VegetationSystem::generateForChunk(int chunkX, int chunkY, float chunkSize,
+                                         const std::vector<float>& heights, int heightmapSize) {
+    if (heights.empty() && (chunkX != 0 || chunkY != 0)) {
+        return;
+    }
+
+    float worldStartX = chunkX * chunkSize;
+    float worldStartZ = chunkY * chunkSize;
+
+    auto sampleH = [&](float wx, float wz) -> float {
+        if (heights.empty() || heightmapSize <= 0) return 0.0f;
+        return terrain::sampleHeightBilinear(heights.data(), heightmapSize, wx, wz);
+    };
+
+    auto sampleSlope = [&](float wx, float wz) -> float {
+        if (heights.empty() || heightmapSize <= 0) return 0.0f;
+        const float d = 1.5f;
+        float hL = sampleH(wx - d, wz);
+        float hR = sampleH(wx + d, wz);
+        float hD = sampleH(wx, wz - d);
+        float hU = sampleH(wx, wz + d);
+        glm::vec3 n = glm::normalize(glm::vec3(hL - hR, 2.0f * d, hD - hU));
+        return 1.0f - n.y; // 0 = flat, 1 = vertical
+    };
+
+    std::uniform_real_distribution<float> posDist(0.0f, chunkSize);
+    std::uniform_real_distribution<float> heightDist(m_config.minTreeHeight, m_config.maxTreeHeight);
+    std::uniform_int_distribution<int> typeDist(0, 2);
+    std::uniform_real_distribution<float> scaleDist(0.5f, 2.0f);
+    std::uniform_real_distribution<float> rotDist(0.0f, 360.0f);
+    std::uniform_real_distribution<float> unitDist(0.0f, 1.0f);
+
+    // 1. Trees: form natural groves via low-frequency noise, avoid steep cliffs & water
+    int numTrees = std::min((int)(chunkSize * chunkSize * m_config.treeDensity), m_config.maxTreesPerChunk);
+    for (int i = 0; i < numTrees; i++) {
+        glm::vec3 pos;
+        pos.x = worldStartX + posDist(m_rng);
+        pos.z = worldStartZ + posDist(m_rng);
+
+        // Grove mask: creates natural tree clusters + open clearings
+        float groveDensity = vegValueNoise(pos.x * 0.018f, pos.z * 0.018f);
+        if (unitDist(m_rng) > groveDensity * 1.25f) continue;
+
+        pos.y = sampleH(pos.x, pos.z);
+        float slope = sampleSlope(pos.x, pos.z);
+
+        if (heights.empty() || (pos.y > 5.5f && slope < 0.28f)) {
+            Tree tree;
+            tree.height = heightDist(m_rng) * (0.7f + 0.5f * groveDensity);
+            tree.radius = tree.height * 0.15f;
+            // Embed trunk base slightly into ground so roots never hover on gentle slopes
+            pos.y -= 0.25f;
+            tree.position = pos;
+            tree.type = typeDist(m_rng);
+            m_trees.push_back(tree);
+        }
+    }
+
+    // 2. Rock Outcrops: cluster near steeper terrain & high ridges, embed base into ground
+    int numRocks = std::min((int)(chunkSize * chunkSize * m_config.rockDensity), m_config.maxRocksPerChunk);
+    const int rocksPerCluster = 4;
+    const int numClusters = std::max(1, (numRocks + rocksPerCluster - 1) / rocksPerCluster);
+    std::uniform_real_distribution<float> clusterJitter(-4.5f, 4.5f);
+    int rocksPlaced = 0;
+
+    for (int c = 0; c < numClusters && rocksPlaced < numRocks; c++) {
+        glm::vec3 center;
+        center.x = worldStartX + posDist(m_rng);
+        center.z = worldStartZ + posDist(m_rng);
+        float centerSlope = sampleSlope(center.x, center.z);
+        float centerH = sampleH(center.x, center.z);
+
+        // Bias rock clusters toward ridges, high ground, or cliff bases
+        if (!heights.empty() && centerSlope < 0.12f && centerH < 12.0f && unitDist(m_rng) > 0.25f) {
+            continue;
+        }
+
+        const int here = std::min(rocksPerCluster, numRocks - rocksPlaced);
+        for (int i = 0; i < here; i++) {
+            // First rock in cluster is the large "hero" boulder; satellites are smaller
+            float spread = (i == 0) ? 0.5f : 1.0f;
+            glm::vec3 pos;
+            pos.x = std::clamp(center.x + clusterJitter(m_rng) * spread, worldStartX, worldStartX + chunkSize - 0.01f);
+            pos.z = std::clamp(center.z + clusterJitter(m_rng) * spread, worldStartZ, worldStartZ + chunkSize - 0.01f);
+            pos.y = sampleH(pos.x, pos.z);
+
+            float sizeMult = (i == 0) ? 1.35f : 0.65f;
+            float sx = scaleDist(m_rng) * sizeMult;
+            float sy = scaleDist(m_rng) * 0.65f * sizeMult;
+            float sz = scaleDist(m_rng) * sizeMult;
+
+            // Embed 20% of rock height into terrain so sloped edges never float
+            pos.y -= sy * 0.20f;
+
+            Rock rock;
+            rock.position = pos;
+            rock.scale = glm::vec3(sx, sy, sz);
+            rock.rotation = rotDist(m_rng);
+            rock.type = (i == 0) ? 0 : typeDist(m_rng);
+            m_rocks.push_back(rock);
+            rocksPlaced++;
+        }
+    }
+
+    // 3. Pebbles: fixed heightmap sampling (previously hardcoded to y=0.0f)
+    int numPebbles = std::min((int)(chunkSize * chunkSize * m_config.pebbleDensity), m_config.maxPebblesPerChunk);
+    std::uniform_real_distribution<float> pebbleScaleDist(0.06f, 0.22f);
+    for (int i = 0; i < numPebbles; i++) {
+        glm::vec3 pos;
+        pos.x = worldStartX + posDist(m_rng);
+        pos.z = worldStartZ + posDist(m_rng);
+        pos.y = sampleH(pos.x, pos.z);
+        float slope = sampleSlope(pos.x, pos.z);
+
+        if (heights.empty() || (pos.y > 4.5f && slope < 0.45f)) {
+            const float s = pebbleScaleDist(m_rng);
+            pos.y -= s * 0.1f;
+            Rock rock;
+            rock.position = pos;
+            rock.scale = glm::vec3(s * 0.9f, s * 0.5f, s);
+            rock.rotation = rotDist(m_rng);
+            rock.type = 3;
+            m_pebbles.push_back(rock);
+        }
+    }
+
+    // 4. Grass & Ground Plants: fixed bilinear heightmap lookup + meadow clustering
+    const int rawPlants = (int)(chunkSize * chunkSize * m_config.grassDensity);
+    int numPlants = std::clamp(rawPlants, 30, 260);
+    std::uniform_real_distribution<float> plantTypeDist(0.0f, 1.0f);
+    std::uniform_real_distribution<float> plantScaleDist(0.65f, 1.45f);
+    std::uniform_real_distribution<float> plantTintDist(0.0f, 1.0f);
+
+    for (int i = 0; i < numPlants; i++) {
+        glm::vec3 pos;
+        pos.x = worldStartX + posDist(m_rng);
+        pos.z = worldStartZ + posDist(m_rng);
+
+        // Meadow noise: grass grows thicker in fertile patches
+        float meadowDensity = vegValueNoise(pos.x * 0.03f + 17.3f, pos.z * 0.03f + 9.1f);
+        if (unitDist(m_rng) > meadowDensity * 1.3f) continue;
+
+        pos.y = sampleH(pos.x, pos.z);
+        float slope = sampleSlope(pos.x, pos.z);
+
+        if (heights.empty() || (pos.y > 5.2f && slope < 0.25f)) {
+            Plant plant;
+            plant.position = pos - glm::vec3(0.0f, 0.03f, 0.0f); // seat roots in soil
+            plant.scale = plantScaleDist(m_rng) * (0.75f + 0.45f * meadowDensity);
+            plant.rotation = rotDist(m_rng);
+            const float r = plantTypeDist(m_rng);
+            plant.type = (r < 0.80f) ? 0 : (r < 0.93f) ? 1 : 2;
+            const float t = plantTintDist(m_rng);
+            if (plant.type == 0) {
+                plant.tint = glm::mix(glm::vec3(0.55f, 0.95f, 0.45f),
+                                      glm::vec3(0.85f, 0.78f, 0.42f), t);
+            } else {
+                plant.tint = glm::mix(glm::vec3(0.75f, 0.98f, 0.6f),
+                                      glm::vec3(0.95f, 0.85f, 0.55f), t);
+            }
+            m_plants.push_back(plant);
+        }
+    }
+}
+Use code with caution.
+
+B. Fix Tree Frustum Pop-In in SimpleWorldRenderer::render (SimpleWorldRenderer.cpp)
+
+In SimpleWorldRenderer::render (lines 398–406), compute the bounding sphere from the model's actual BoundingBox and instance scale instead of a hardcoded 5.0f:
+cpp
+const BoundingBox& bb = model->GetBoundingBox();
+const float baseRadius = bb.IsValid() ? glm::length(bb.Extent()) : 5.0f;
+
+for (const auto& inst : m_instances) {
+    if (inst.model != model) continue;
+    const glm::vec3 pos = glm::vec3(inst.modelMatrix[3]);
+    const float instScale = glm::length(glm::vec3(inst.modelMatrix[0]));
+    if (m_frustumCulling && !culler.isSphereInFrustum(pos + glm::vec3(0.0f, baseRadius * instScale * 0.5f, 0.0f),
+                                                      baseRadius * instScale)) {
+        continue;
+    }
+    InstanceData data;
+    data.ModelMatrix = inst.modelMatrix;
+    data.Color = inst.color;
+    m_scratch.push_back(data);
+}
+Use code with caution.
+
+C. Feed the Real Heightmap in WorldManager::transferVegetationInstances (WorldManager.cpp)
+
+In WorldManager.cpp line 326, transferVegetationInstances() currently passes an empty std::vector<float> heights; into m_vegetation->generateForChunk(...), which restricts generation to chunk (0, 0). Pass m_terrain->getHeightmap() and m_terrain->getHeightmapSize() so your entire 5x5 chunk radius populates with slope-aware groves, boulder outcrops, pebbles, and grass meadows.
+Would you like to inspect shaderSystem/VS.glsl and FS.glsl (the instanced vegetation/prop shader used by SimpleWorldRenderer) so we can add bottom-up terrain color blending, contact AO, and world-space wind gust waves to your grass and trees?
+Your VS.glsl and FS.glsl are super clean and already support instanced InstanceColor, normal/roughness/AO maps, wind sway, and subsurface leaf scattering!
+To visually lock your grass, bushes, trees, and rocks into your terrain_splat ground (so they don't look like sharp cutouts pasted on top of the terrain), add three targeted upgrades to VS.glsl and FS.glsl:
+
+1. Pass Local Height (vLocalY) from VS.glsl + Rolling Gust Waves
+
+In VS.glsl, pass out float vLocalY; (so FS.glsl knows how close each pixel is to the ground root) and modulate wind with a traveling gust envelope so grass waves ripple across hills instead of swaying uniformly:
+glsl
+// In VS.glsl outputs:
+out float vLocalY;
+
+// Inside main() after skinnedPos:
+vLocalY = max(skinnedPos.y, 0.0);
+
+// Upgraded wind block in VS.glsl:
+if (uWindStrength > 0.0) {
+    float bend = vLocalY * vLocalY; // quadratic bend: roots stay firmly planted, tips flex
+    float gust = 0.65 + 0.35 * sin(uTime * 1.1 + worldPos.x * 0.04 + worldPos.z * 0.03);
+    float flutter = sin(uTime * 3.2 + worldPos.x * 0.35 + worldPos.z * 0.35);
+    float sway = flutter * bend * uWindStrength * gust;
+    worldPos.x += uWindDir.x * sway;
+    worldPos.z += uWindDir.z * sway;
+    // Slight downward dip when bent sideways so grass blades preserve arc length
+    worldPos.y -= abs(sway) * 0.15;
+}
+Use code with caution.
+• Why bend = vLocalY * vLocalY matters: Linear localH moves the bottom of the grass stem sideways, making blades slide off their roots. Quadratic vLocalY * vLocalY keeps the root 100% locked to the terrain while bending the upper tips gracefully.
+
+2. Root Contact AO & Ground-Tint Blending in FS.glsl
+
+In FS.glsl (in float vLocalY;), use vLocalY to darken the base of plants/rocks where they meet the soil, and tint grass roots toward the earth tone so there is no harsh seam:
+glsl
+// In FS.glsl inputs:
+in float vLocalY;
+
+// Uniforms for ground grounding (optional, defaults match your terrain grass/earth tint):
+uniform vec3 uGroundRootColor = vec3(0.22, 0.28, 0.14);
+Use code with caution.
+Inside FS.glsl main(), right after texColor *= InstanceColor.rgb;:
+glsl
+// 1. Root Ground-Color Bleeding (foliage only, gated by uSubsurface > 0):
+// Blends the bottom 25cm of grass/bushes into the earth/grass base tone so
+// blades emerge naturally out of the terrain instead of looking pasted on.
+if (uSubsurface > 0.0) {
+    float rootBlend = 1.0 - smoothstep(0.0, 0.28, vLocalY);
+    texColor = mix(texColor, texColor * uGroundRootColor * 2.2, rootBlend * 0.65);
+}
+
+// 2. Contact Grounding AO (all instanced world objects: rocks, trees, plants):
+// Darkens the bottom 35cm where the object touches the terrain, simulating
+// soft ambient contact shadow even outside CSM cascade range.
+if (uDisableInstancing == 0) {
+    float groundAO = mix(0.42, 1.0, smoothstep(0.0, 0.35, vLocalY));
+    litColor *= groundAO;
+}
+Use code with caution.
+
+3. Alpha-Cutout Transparency for Leaves & Grass Blades (FS.glsl)
+
+If your foliage glTF textures (texture_diffuse1) carry an alpha channel for individual leaf cards or grass blades, add an alpha-test discard right after sampling texture_diffuse1 in FS.glsl (using texture(texture_diffuse1, TexCoords).rgba):
+glsl
+vec4 diffSample = texture(texture_diffuse1, TexCoords);
+if (uSubsurface > 0.0 && diffSample.a < 0.35) {
+    discard; // Crisp leaf/grass edges without sorting artifacts
+}
+vec3 texColor = diffSample.rgb;
+Use code with caution.
+
+Summary of What You'll See
+
+• Locked Grass Roots: Quadratic vLocalY * vLocalY wind sway prevents grass bases from sliding across the terrain, while rolling gust waves sweep across meadows.
+• Seamless Ground Contact: groundAO and rootBlend ground every rock, tree trunk, and grass tuft into the terrain surface with soft ambient contact darkening.
+• Crisp Foliage Silhouettes: diffSample.a < 0.35 discards transparent leaf card borders cleanly without depth-buffer occlusion bugs.
+Would you like to wire Height-Based Texture Blending + Micro-Shadows + Wet Shorelines into terrain_splat.frag next, or start testing these terrain, vegetation, and physics improvements in your editor?
+

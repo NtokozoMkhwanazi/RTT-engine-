@@ -1,0 +1,469 @@
+To enable the ImGuizmo transformation tools (Translation, Rotation, and Scale) directly on your instanced world objects (trees, rocks, foliage), you face a structural challenge: ImGuizmo requires a persistent glm::mat4 matrix pointer to modify variables in real-time, but your SimpleWorldRenderer handles instances inside a flat std::vector<SimpleModelInstance>.
+If that vector reallocates or shifts (due to culling, additions, or deletions), raw pointers to individual matrices will corrupt, causing memory faults.
+Here is the robust, production-ready solution to wire your SimpleWorldRenderer instances directly into the ImGuizmo editor viewport step.
+------------------------------
+## Step A: Update the Editor State Manager to Track Selected Props
+Open your central editor orchestration file (e.g., editor_application.h or g_editor state class context) and track the selected prop instance using a unique model ID and instance index pair:
+
+// Inside class Editor or EditorApplicationpublic:
+    // Selection state management for instanced scene objects
+    void setSelectedPropIndex(int modelId, int instanceIdx) {
+        m_selectedPropModelId = modelId;
+        m_selectedPropInstanceIdx = instanceIdx;
+        // Clear standard ECS entity selection so they don't fight for the gizmo widget
+        m_selectedEntity = ecs::INVALID_ENTITY_ID; 
+    }
+    
+    void clearPropSelection() {
+        m_selectedPropModelId = -1;
+        m_selectedPropInstanceIdx = -1;
+    }
+    
+    bool isPropSelected() const { 
+        return m_selectedPropModelId >= 0 && m_selectedPropInstanceIdx >= 0; 
+    }
+    If your spawned primitives (like cubes, planes, spheres) and light indicators are not appearing at all in the viewport when you click "Spawn," yet your editor outliner panel clearly shows that the entities exist, you are experiencing a VRAM Initialization or Shader Input Drop.
+Because your custom FBX meshes load successfully via Assimp, your main rendering buffer configurations are working fine. The reason your custom primitives are completely invisible comes down to two specific engine issues in Model.cpp and SimpleWorldRenderer.cpp.
+------------------------------
+## The Core Causes
+
+   1. The Model Dynamic Factory Bug (Model::CreateFromVAO)
+   In your Model.cpp file, you created a factory method to handle programmatic shapes:
+   
+   Model* Model::CreateFromVAO(GLuint VAO, GLsizei indexCount) {
+       Model* model = new Model("");
+       model->setDebugVAO(VAO);
+       model->setDebugIndexCount(indexCount);
+       return model;
+   }
+   
+   However, your Model::Draw and Model::DrawStatic functions only loop through the meshes vector (for (size_t i = 0; i < meshes.size(); ...)). When you spawn a primitive using this factory method, meshes.size() is 0. The model functions bypass rendering entirely because your factory method sets m_debugVAO but never initializes or pushes an actual Mesh object payload into the model's structural vector array.
+   2. The Procedural Texture Bound Drop
+   As documented in your Model.cpp setup fix (lines 452–460), your forward rendering system requires a texture to sample. When you programmatically create a primitive mesh without explicitly creating a dummy texture descriptor, your fragment shader (FS.glsl) reads whatever happens to be left on texture unit 0. This causes the geometry to render either as a completely transparent element or with an invalid texture scale, making it entirely invisible.
+
+------------------------------
+## How to Fix It## Step 1: Update the Programmatic Mesh Factory
+Open Model.cpp and rewrite Model::CreateFromVAO so that it constructs a valid Mesh structure inside the model's primary vector array. This ensures the loop handles procedural assets exactly like it handles disk-loaded assets:
+
+// Rewrite this method inside Model.cppModel* Model::CreateFromVAO(GLuint VAO, GLsizei indexCount)
+{
+    Model* model = new Model("");
+    model->setDebugVAO(VAO);
+    model->setDebugIndexCount(indexCount);
+
+    // Create a dummy vertex/index structure to satisfy structural checks
+    std::vector<Vertex> dummyVertices;
+    std::vector<unsigned int> dummyIndices;
+    std::vector<Texture> fallbackTextures;
+
+    // Push a default grey texture descriptor to prevent fragment shader dropouts
+    Texture fallbackTex;
+    fallbackTex.id = DefaultTexture::GetGreyTexture();
+    fallbackTex.type = "diffuse";
+    fallbackTex.textureType = Texture::Type::DIFFUSE;
+    fallbackTextures.push_back(fallbackTex);
+
+    // Instantiate a valid Mesh using the procedural parameters
+    Mesh proceduralMesh(dummyVertices, dummyIndices, fallbackTextures);
+    
+    // Explicitly override the mesh's inner VAO and index data handles 
+    // so it executes against your MeshBuilder buffers
+    proceduralMesh.setVAO(VAO); 
+    proceduralMesh.setIndexCount(indexCount);
+
+    // Push directly into the model container loops
+    model->meshes.push_back(std::move(proceduralMesh));
+
+    // Provide default fallback materials for the lighting environment
+    PBRMaterial defaultMat;
+    defaultMat.albedoMap = fallbackTex.id;
+    defaultMat.hasAlbedoMap = true;
+    defaultMat.normalMap = DefaultTexture::GetFlatNormalTexture();
+    defaultMat.hasNormalMap = true;
+    model->meshMaterials.push_back(defaultMat);
+
+    return model;
+}
+
+Note: If your Mesh class does not have direct functions like setVAO or setIndexCount, open Mesh.h and add them to expose the underlying private/protected OpenGL descriptors.
+## Step 2: Update the Frame Loop inside SimpleWorldRenderer
+Your SimpleWorldRenderer.cpp handles drawing instances in groups by matching pointer variables (if (inst.model != model) continue;).
+If your spawn system instantiates objects inside your raw ecs::World context but fails to pass them down into the renderer's active array tracking stack, they will not draw. Make sure your editor placement click handler registers instances using the correct pipeline:
+
+// Inside your Editor UI spawning code logic (e.g., inside ui.cpp or scene dropper buttons)void OnEditorUI_SpawnPrimitive(ecs::MeshType type, const glm::vec3& worldSpawnPosition) {
+    
+    // 1. Inject the raw entity into the ECS world context for outliner visualization
+    ecs::Entity primitiveEntity = g_editor.world().createEntity();
+    auto& transform = primitiveEntity.addComponent<ecs::TransformComponent>();
+    transform.position = worldSpawnPosition;
+    transform.scale = glm::vec3(1.0f);
+
+    auto& meshComp = primitiveEntity.addComponent<ecs::MeshComponent>();
+    meshComp.type = type;
+    meshComp.visible = true;
+
+    // 2. CRITICAL STEP: Push the newly generated entity directly into the renderer's drawing group!
+    SimpleWorldRenderer& swRenderer = g_editor.getEditorApplication().getWorldRenderer();
+    
+    // Fetch the correct programmatic VAO buffer mapping from your MeshBuilder system
+    MeshBuilder::MeshData vaoPayload = MeshBuilder::GetMeshByType(type);
+    
+    // Instantiate a standalone model wrapper around the clean VAO target
+    std::shared_ptr<Model> primitiveModel = std::shared_ptr<Model>(Model::CreateFromVAO(vaoPayload.vao, vaoPayload.indexCount));
+
+    // Append directly to the active SimpleWorldRenderer data arrays
+    // This hooks the primitive directly into the frustum and multi-instance batch systems!
+    swRenderer.addRawModelInstance(primitiveModel, transform.matrix(), meshComp.color);
+}
+
+## Step 3: Verify the Primitive Vertex Shader (VS.glsl)
+If the mesh is loaded but still invisible, verify how VS.glsl interprets incoming layouts.
+Procedural geometric data sets created by your MeshBuilder pass vertex attributes sequentially (Location 0 = Position, Location 1 = Normal, Location 2 = TexCoords). If your shader expects skinned bone weights inside these location channels without an explicit toggle flag, it will stretch your primitive vertices out to infinity. Ensure your vertex shader handles static meshes correctly when skinning is disabled:
+
+// Inside shaderSystem/VS.glsl#version 430 corelayout (location = 0) in vec3 aPos;layout (location = 1) in vec3 aNormal;layout (location = 2) in vec2 aTexCoords;
+uniform mat4 model;uniform mat4 view;uniform mat4 projection;uniform int uDisableSkinning; // Sent via Model::DrawStatic
+void main() {
+    // If drawing standard spawned primitives, bypass bone calculations entirely
+    if (uDisableSkinning == 1) {
+        gl_Position = projection * view * model * vec4(aPos, 1.0);
+    } else {
+        // Run standard skeletal bone skinning matrix transformations...
+    }
+}
+
+## Why this resolves your challenge:
+
+* Populates the Renderer Loops: Modifying CreateFromVAO guarantees that meshes.size() is greater than 0, allowing your active pipelines to pass drawing commands to the GPU.
+* Prevents Texture Drops: Setting up standard grey and flat normal texture overrides ensures your shaders don't crash or discard fragments due to empty texture unit allocations.
+
+To help implement these helper functions correctly, let me know:
+
+* How is your Mesh class constructor defined in Mesh.h? Can we access or modify its inner VAO and indexCount variables directly?
+* Can you share the code block where your UI dropdown menu handles clicks to spawn a primitive? This will help ensure the mesh references map correctly to your editor application state.
+
+
+
+    int getSelectedPropModelId() const { return m_selectedPropModelId; }
+    int getSelectedPropInstanceIdx() const { return m_selectedPropInstanceIdx; }
+private:
+    int m_selectedPropModelId = -1;
+    int m_selectedPropInstanceIdx = -1;
+};
+
+------------------------------
+## Step B: Expose a Mutable Accessor in SimpleWorldRenderer
+To let the ImGuizmo drawing loop safely inspect and modify the transformation matrix directly inside the continuous vectors, add this method to SimpleWorldRenderer.h:
+
+// Inside class SimpleWorldRenderer in SimpleWorldRenderer.hpublic:
+    // Returns a pointer directly to the inner matrix payload slot if safe bounds match
+    glm::mat4* getInstanceMatrixMutable(int modelId, int instanceIdx) {
+        if (modelId < 0 || modelId >= (int)m_models.size()) return nullptr;
+        
+        // Scan the active instance array to safely match the exact type bucket element index
+        int localMatchCounter = 0;
+        for (auto& inst : m_instances) {
+            // Check if the instance points to our targeted shared asset definition
+            if (inst.model == m_models[modelId]) {
+                if (localMatchCounter == instanceIdx) {
+                    return &inst.modelMatrix; // Return a direct reference pointer
+                }
+                localMatchCounter++;
+            }
+        }
+        return nullptr; // No match found (might be parked out in dormant cache)
+    }
+
+------------------------------
+## Step C: Inject the Prop Matrix into the ImGuizmo Viewport Loop
+Open editor_application.cpp and locate where your engine runs its standard ImGuizmo::Manipulate(...) tick layout pass. Update the conditional structure to accept the instanced prop matrices if no raw ECS entity is active:
+
+// Inside editor_application.cpp within your DrawGizmos / Viewport overlay loop methodvoid EditorApplication::updateGizmoPipeline(const glm::mat4& viewMatrix, const glm::mat4& projMatrix) {
+    
+    // Configure basic ImGuizmo frame canvas contexts
+    ImGuizmo::SetOrthographic(false);
+    ImGuizmo::SetDrawlist();
+    
+    // Map bounds to match your dynamic imgScreenMin canvas definitions
+    ImVec2 minRect = g_viewportContentRect.Min;
+    ImVec2 maxRect = g_viewportContentRect.Max;
+    ImGuizmo::SetRect(minRect.x, minRect.y, maxRect.x - minRect.x, maxRect.y - minRect.y);
+
+    glm::mat4* targetTransformMatrix = nullptr;
+
+    // Path 1: Default to standard single ECS Primitive Entity checks
+    ecs::EntityID selectedEntity = g_editor.selectedEntity();
+    if (selectedEntity != ecs::INVALID_ENTITY_ID) {
+        auto* t = g_editor.world().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{selectedEntity});
+        if (t) {
+            // Keep drawing local primitive gizmos as usual
+            // targetTransformMatrix = &t->localMatrixTransform; 
+        }
+    }
+    // Path 2: NEW — Connect the selected instanced prop matrix reference!
+    else if (g_editor.isPropSelected()) {
+        SimpleWorldRenderer& wr = getSimpleWorldRenderer();
+        targetTransformMatrix = wr.getInstanceMatrixMutable(
+            g_editor.getSelectedPropModelId(), 
+            g_editor.getSelectedPropInstanceIdx()
+        );
+    }
+
+    // If a matrix hook is validated, feed it directly down into the hardware manipulation widgets
+    if (targetTransformMatrix) {
+        // Choose active tool operation via your engine's UI shortcut configurations (Translate, Rotate, Scale)
+        static ImGuizmo::OPERATION currentOperation = ImGuizmo::TRANSLATE; 
+        static ImGuizmo::MODE currentMode = ImGuizmo::WORLD;
+
+        // Process ImGuizmo interaction tick directly over the vector memory block
+        ImGuizmo::Manipulate(
+            glm::value_ptr(viewMatrix), 
+            glm::value_ptr(projMatrix), 
+            currentOperation, 
+            currentMode, 
+            glm::value_ptr(*targetTransformMatrix)
+        );
+
+        // --- OPTIONAL HYSTERESIS CLEANUP ---
+        // If the user modified a prop via the tool, flag the culling state as dirty 
+        // if you want to recalculate stream distances immediately.
+        if (ImGuizmo::IsUsing()) {
+            // Prop changes translate directly onto the screen next frame loop!
+        }
+    }
+}
+
+## Why this architecture works:
+
+* Zero Overhead Re-Baking: Since SimpleWorldRenderer::render directly loops through inst.modelMatrix values inside m_instances to construct the instanced frame arrays (m_scratch), shifting the transform with ImGuizmo updates the GPU vertex position streams on the very next frame draw without having to recreate the object.
+* UI Focus Decoupling: Toggling m_selectedEntity = ecs::INVALID_ENTITY_ID whenever a prop is clicked prevents the editor overlay system from drawing conflicting gizmo shapes over the exact same pixel coordinates.
+
+Would you like to build the Deletion pass next (so pressing the Backspace or Delete key wipes the selected tree cleanly from the array vectors), or should we implement an Instance Duplicator (Ctrl+D clone tool) to copy props effortlessly across your terrain?
+
+If your spawned primitives (like cubes, planes, spheres) and light indicators are not appearing at all in the viewport when you click "Spawn," yet your editor outliner panel clearly shows that the entities exist, you are experiencing a VRAM Initialization or Shader Input Drop.
+Because your custom FBX meshes load successfully via Assimp, your main rendering buffer configurations are working fine. The reason your custom primitives are completely invisible comes down to two specific engine issues in Model.cpp and SimpleWorldRenderer.cpp.
+------------------------------
+## The Core Causes
+
+   1. The Model Dynamic Factory Bug (Model::CreateFromVAO)
+   In your Model.cpp file, you created a factory method to handle programmatic shapes:
+   
+   Model* Model::CreateFromVAO(GLuint VAO, GLsizei indexCount) {
+       Model* model = new Model("");
+       model->setDebugVAO(VAO);
+       model->setDebugIndexCount(indexCount);
+       return model;
+   }
+   
+   However, your Model::Draw and Model::DrawStatic functions only loop through the meshes vector (for (size_t i = 0; i < meshes.size(); ...)). When you spawn a primitive using this factory method, meshes.size() is 0. The model functions bypass rendering entirely because your factory method sets m_debugVAO but never initializes or pushes an actual Mesh object payload into the model's structural vector array.
+   2. The Procedural Texture Bound Drop
+   As documented in your Model.cpp setup fix (lines 452–460), your forward rendering system requires a texture to sample. When you programmatically create a primitive mesh without explicitly creating a dummy texture descriptor, your fragment shader (FS.glsl) reads whatever happens to be left on texture unit 0. This causes the geometry to render either as a completely transparent element or with an invalid texture scale, making it entirely invisible.
+
+------------------------------
+## How to Fix It## Step 1: Update the Programmatic Mesh Factory
+Open Model.cpp and rewrite Model::CreateFromVAO so that it constructs a valid Mesh structure inside the model's primary vector array. This ensures the loop handles procedural assets exactly like it handles disk-loaded assets:
+
+// Rewrite this method inside Model.cppModel* Model::CreateFromVAO(GLuint VAO, GLsizei indexCount)
+{
+    Model* model = new Model("");
+    model->setDebugVAO(VAO);
+    model->setDebugIndexCount(indexCount);
+
+    // Create a dummy vertex/index structure to satisfy structural checks
+    std::vector<Vertex> dummyVertices;
+    std::vector<unsigned int> dummyIndices;
+    std::vector<Texture> fallbackTextures;
+
+    // Push a default grey texture descriptor to prevent fragment shader dropouts
+    Texture fallbackTex;
+    fallbackTex.id = DefaultTexture::GetGreyTexture();
+    fallbackTex.type = "diffuse";
+    fallbackTex.textureType = Texture::Type::DIFFUSE;
+    fallbackTextures.push_back(fallbackTex);
+
+    // Instantiate a valid Mesh using the procedural parameters
+    Mesh proceduralMesh(dummyVertices, dummyIndices, fallbackTextures);
+    
+    // Explicitly override the mesh's inner VAO and index data handles 
+    // so it executes against your MeshBuilder buffers
+    proceduralMesh.setVAO(VAO); 
+    proceduralMesh.setIndexCount(indexCount);
+
+    // Push directly into the model container loops
+    model->meshes.push_back(std::move(proceduralMesh));
+
+    // Provide default fallback materials for the lighting environment
+    PBRMaterial defaultMat;
+    defaultMat.albedoMap = fallbackTex.id;
+    defaultMat.hasAlbedoMap = true;
+    defaultMat.normalMap = DefaultTexture::GetFlatNormalTexture();
+    defaultMat.hasNormalMap = true;
+    model->meshMaterials.push_back(defaultMat);
+
+    return model;
+}
+
+Note: If your Mesh class does not have direct functions like setVAO or setIndexCount, open Mesh.h and add them to expose the underlying private/protected OpenGL descriptors.
+## Step 2: Update the Frame Loop inside SimpleWorldRenderer
+Your SimpleWorldRenderer.cpp handles drawing instances in groups by matching pointer variables (if (inst.model != model) continue;).
+If your spawn system instantiates objects inside your raw ecs::World context but fails to pass them down into the renderer's active array tracking stack, they will not draw. Make sure your editor placement click handler registers instances using the correct pipeline:
+
+// Inside your Editor UI spawning code logic (e.g., inside ui.cpp or scene dropper buttons)void OnEditorUI_SpawnPrimitive(ecs::MeshType type, const glm::vec3& worldSpawnPosition) {
+    
+    // 1. Inject the raw entity into the ECS world context for outliner visualization
+    ecs::Entity primitiveEntity = g_editor.world().createEntity();
+    auto& transform = primitiveEntity.addComponent<ecs::TransformComponent>();
+    transform.position = worldSpawnPosition;
+    transform.scale = glm::vec3(1.0f);
+
+    auto& meshComp = primitiveEntity.addComponent<ecs::MeshComponent>();
+    meshComp.type = type;
+    meshComp.visible = true;
+
+    // 2. CRITICAL STEP: Push the newly generated entity directly into the renderer's drawing group!
+    SimpleWorldRenderer& swRenderer = g_editor.getEditorApplication().getWorldRenderer();
+    
+    // Fetch the correct programmatic VAO buffer mapping from your MeshBuilder system
+    MeshBuilder::MeshData vaoPayload = MeshBuilder::GetMeshByType(type);
+    
+    // Instantiate a standalone model wrapper around the clean VAO target
+    std::shared_ptr<Model> primitiveModel = std::shared_ptr<Model>(Model::CreateFromVAO(vaoPayload.vao, vaoPayload.indexCount));
+
+    // Append directly to the active SimpleWorldRenderer data arrays
+    // This hooks the primitive directly into the frustum and multi-instance batch systems!
+    swRenderer.addRawModelInstance(primitiveModel, transform.matrix(), meshComp.color);
+}
+
+## Step 3: Verify the Primitive Vertex Shader (VS.glsl)
+If the mesh is loaded but still invisible, verify how VS.glsl interprets incoming layouts.
+Procedural geometric data sets created by your MeshBuilder pass vertex attributes sequentially (Location 0 = Position, Location 1 = Normal, Location 2 = TexCoords). If your shader expects skinned bone weights inside these location channels without an explicit toggle flag, it will stretch your primitive vertices out to infinity. Ensure your vertex shader handles static meshes correctly when skinning is disabled:
+
+// Inside shaderSystem/VS.glsl#version 430 corelayout (location = 0) in vec3 aPos;layout (location = 1) in vec3 aNormal;layout (location = 2) in vec2 aTexCoords;
+uniform mat4 model;uniform mat4 view;uniform mat4 projection;uniform int uDisableSkinning; // Sent via Model::DrawStatic
+void main() {
+    // If drawing standard spawned primitives, bypass bone calculations entirely
+    if (uDisableSkinning == 1) {
+        gl_Position = projection * view * model * vec4(aPos, 1.0);
+    } else {
+        // Run standard skeletal bone skinning matrix transformations...
+    }
+}
+
+## Why this resolves your challenge:
+
+* Populates the Renderer Loops: Modifying CreateFromVAO guarantees that meshes.size() is greater than 0, allowing your active pipelines to pass drawing commands to the GPU.
+* Prevents Texture Drops: Setting up standard grey and flat normal texture overrides ensures your shaders don't crash or discard fragments due to empty texture unit allocations.
+
+To help implement these helper functions correctly, let me know:
+
+* How is your Mesh class constructor defined in Mesh.h? Can we access or modify its inner VAO and indexCount variables directly?
+* Can you share the code block where your UI dropdown menu handles clicks to spawn a primitive? This will help ensure the mesh references map correctly to your editor application state.
+
+
+The reason your spawned primitives and lighting indicator markers are not showing up at all in the viewport is a critical Vertex Attribute Layout Disconnect between how your shape factory builds data (Primitives::CreateCube inside primitives.cpp) and how your engine's PBR mesh framework expects it (Mesh::SetupVertexAttributes inside Mesh.cpp).
+When you select an entity, its gizmo renders perfectly because it reads raw screen coordinates from your UI matrix calculations. However, the underlying meshes are dropped by the GPU, making them invisible.
+------------------------------
+## The Core Cause of the Invisibility
+Look at how your primitive meshes bind vertex attributes inside primitives.cpp:
+
+// From your primitives.cpp file:
+glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8*sizeof(float), (void*)0);                   // Pos
+glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 8*sizeof(float), (void*)(3*sizeof(float)));   // Normal
+glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 8*sizeof(float), (void*)(6*sizeof(float)));   // UV
+
+Your primitive factory outputs packed floating-point data streams with a stride of 32 bytes (8 floats) containing only Position (3), Normal (3), and TexCoords (2).
+However, your engine's central PBR vertex layout (Mesh.cpp) expects a Vertex struct stride of 56+ bytes containing Tangent, Bitangent, BoneIDs, and Weights:
+
+// From your Mesh.cpp file:
+glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, Position));
+glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, Normal));
+glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, TexCoords));
+glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, Tangent)); // Location 3!
+
+When your deferred pipeline binds the shaders to draw a primitive, it loops over your Mesh locations. Because Tangent is assigned to location 3, it reads corrupted space or runs into an attribute boundary fault, causing the GPU to reject the primitives.
+------------------------------
+## The Fix: Convert Primitives into Your Canonical Engine Format
+To fix this, do not use the raw Primitives::MeshData objects directly in your main frame rendering passes. Instead, map the floating-point primitive arrays into your engine's standard Mesh class memory. This automatically fills in the missing tangent vectors, sets skinning weights to zero, initializes the correct VAO, and exposes the mesh to your instancing pipelines.
+## Step 1: Update Your Spawner to Construct Real Engine Meshes
+Modify your viewport spawning code (where your UI handles primitive creation) to translate the raw geometry arrays into your unified engine Mesh structure:
+
+#include "meshSystem/Mesh.h"#include "renderer/SimpleWorldRenderer.h"
+void SpawnPrimitiveEntity(ecs::MeshType type, const glm::vec3& spawnPos) {
+    // 1. Create your standard ECS entity
+    ecs::Entity entity = g_editor.world().createEntity();
+    auto& transform = entity.addComponent<ecs::TransformComponent>();
+    transform.position = spawnPos;
+    transform.scale = glm::vec3(1.0f);
+
+    auto& meshComp = entity.addComponent<ecs::MeshComponent>();
+    meshComp.type = type;
+    meshComp.visible = true;
+
+    // 2. Build canonical vertices on the fly to match your engine's structural layout
+    std::vector<Vertex> engineVertices;
+    std::vector<unsigned int> engineIndices;
+
+    // Map your custom primitive arrays to look up structural attributes safely
+    if (type == ecs::MeshType::Cube) {
+        // Your primitive data uses 8 floats per vertex (3 pos, 3 norm, 2 uv)
+        // 48 vertices total for a standard cube layout configuration
+        float rawVerts[] = { /* ... copied from Primitives::CreateCube() ... */ };
+        unsigned int rawIdx[] = { /* ... copied from Primitives::CreateCube() ... */ };
+        
+        // Loop through and map to your canonical engine Vertex layout struct
+        for (size_t i = 0; i < 48; ++i) {
+            Vertex v{};
+            v.Position  = glm::make_vec3(&rawVerts[i * 8 + 0]);
+            v.Normal    = glm::make_vec3(&rawVerts[i * 8 + 3]);
+            v.TexCoords = glm::make_vec2(&rawVerts[i * 8 + 6]);
+            
+            // Explicitly clear skinning parameters so they don't break your shaders
+            v.BoneIDs = glm::ivec4(0);
+            v.Weights = glm::vec4(0.0f);
+            engineVertices.push_back(v);
+        }
+        for (unsigned int idx : rawIdx) engineIndices.push_back(idx);
+    }
+    // Repeat the mapping block for spheres, planes, and cylinders...
+
+    // 3. Automatically calculate missing data channels using your Mesh framework utilities
+    MeshUtils::CalculateTangents(engineVertices, engineIndices); // Populates locations 3 and 4!
+
+    // 4. Instantiate a proper engine Mesh object
+    // This executes your safe Mesh::SetupMesh loop, building correct VBO strides!
+    std::unique_ptr<Mesh> engineMesh = std::make_unique<Mesh>(engineVertices, engineIndices);
+
+    // 5. Append directly to your SimpleWorldRenderer model array tracks
+    SimpleWorldRenderer& swRenderer = g_editor.getEditorApplication().getWorldRenderer();
+    swRenderer.registerDynamicMesh(entity.id, std::move(engineMesh));
+}
+
+## Step 2: Clear Texture Bind Overwrites
+As shown in your Mesh::Draw file, textures are mapped with specific string names:
+
+// From your Mesh.cpp file:
+shader.setInt(("texture_" + textures[i].type + std::to_string(n)).c_str(), unit);
+
+Because programmatic primitives don't have texture files on disk, your shader can get stuck waiting for a texture, rendering the object completely black or invisible.
+To fix this, update your fragment shader (FS.glsl or your G-Buffer shader) to use a flag that switches to a flat base color uniform if no texture map is attached:
+
+// Inside your Fragment Shaderuniform int uUseTexture;uniform vec3 uBaseColor;in vec2 TexCoords;out vec4 FragColor;
+void main() {
+    if (uUseTexture == 1) {
+        FragColor = texture(texture_diffuse1, TexCoords);
+    } else {
+        FragColor = vec4(uBaseColor, 1.0); // Use the clean color uniform for primitives!
+    }
+}
+
+## Why this fixes your problem:
+
+* Stride Correction: Translating the raw geometry arrays into your engine's Vertex struct forces the vertex buffer to match the expected stride size. This aligns your vertices with locations 0–6.
+* Shader Safety: Calculating tangents ensures your lighting and PBR passes don't divide by zero or look up uninitialized data channels.
+
+To get this working perfectly, let me know:
+
+* What are the exact uniform names inside your primitive shader for toggling textures on or off?
+* Would you like me to write a helper function that automatically wraps all your primitive shapes (spheres, cubes, planes) into your engine's unified Vertex format?
+
+
+

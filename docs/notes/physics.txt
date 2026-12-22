@@ -1,0 +1,284 @@
+================================================================================
+PHYSICS ENGINE ARCHITECTURAL REVIEW & BUGFIX MANDATE
+================================================================================
+Author: AI Engine Architecture Specialist
+Date: August 2026
+Target System: Rigid Body Constraint Solver & Collisions (GJK/EPA/Substepping)
+Status: CRITICAL FIXES REQUIRED
+
+This document outlines structural space-mismatch bugs, mathematical traps,
+and memory leaks discovered across the physics system files. It provides production-ready 
+C++ replacements to stabilize the engine, eliminate joint explosions, and ensure accurate 
+collision responses.
+
+================================================================================
+1. THE CONSTRAINT LIFETIME CRASH (Handle-vs-Pointer Desync)
+================================================================================
+Location: PhysicsWorld.h, Constraint.h, Physics.cpp
+Impact:   Total loss of constraint functionality / Dangling references / Joint leaks.
+
+THE PROBLEM:
+The PhysicsWorld architecture was moved to a high-performance contiguous vector storage 
+model (std::vector<RigidBody> bodies). This prevents allocation fragmentation and eliminates
+shared_ptr overhead. However, the constraint classes (JointConstraint, DistanceConstraint, etc.) 
+still track bodies using std::shared_ptr<RigidBody>. 
+
+When bodies are registered using the legacy wrapper:
+  void PhysicsWorld::addBody(const std::shared_ptr<RigidBody>& body) {
+      if (body) { bodies.push_back(std::move(*body)); }
+  }
+The system copies properties OUT of the heap memory tracking node and appends them into 
+the flat vector. The external shared_ptr now tracks dead data. The actual body living 
+inside the world's internal dynamic array completely bypasses constraint limits, while joint 
+solvers write positional corrections to isolated, disconnected heap memory.
+
+THE ARCHITECTURAL FIX:
+Redesign the Constraint base class and all inheriting joints to exclusively accept and evaluate 
+BodyHandle abstractions. This guarantees memory-safe index tracking through the world array.
+
+--- SUGGESTED CODE REFACTOR (Constraint.h & Constraint.cpp) ---
+
+#pragma once
+#include "RigidBody.h"
+#include "Physics.h"
+
+class HandleConstraint {
+public:
+    virtual ~HandleConstraint() = default;
+    virtual void solve(class PhysicsWorld& world, float dt) = 0;
+    virtual void preSolve(class PhysicsWorld& world, float dt) {}
+    virtual void postSolve(class PhysicsWorld& world, float dt) {}
+};
+
+class HandleDistanceConstraint : public HandleConstraint {
+public:
+    HandleDistanceConstraint(BodyHandle handleA, BodyHandle handleB, float fixedDistance, float stiffnessValue = 0.8f)
+        : bodyA(handleA), bodyB(handleB), restDistance(fixedDistance), stiffness(stiffnessValue) {}
+
+    void solve(class PhysicsWorld& world, float dt) override {
+        RigidBody* a = world.getBody(bodyA);
+        RigidBody* b = world.getBody(bodyB);
+        if (!a || !b) return;
+
+        glm::vec3 delta = b->position - a->position;
+        float currentDistance = glm::length(delta);
+        
+        if (currentDistance > 1e-6f) {
+            float error = currentDistance - restDistance;
+            glm::vec3 correction = glm::normalize(delta) * error * stiffness * 0.5f;
+
+            float invMassA = a->isStatic ? 0.0f : (a->mass > 0.0f ? 1.0f / a->mass : 0.0f);
+            float invMassB = b->isStatic ? 0.0f : (b->mass > 0.0f ? 1.0f / b->mass : 0.0f);
+            float totalInvMass = invMassA + invMassB;
+
+            if (totalInvMass > 0.0f) {
+                if (!a->isStatic) a->position += correction * (invMassA / totalInvMass);
+                if (!b->isStatic) b->position -= correction * (invMassB / totalInvMass);
+            }
+        }
+    }
+
+private:
+    BodyHandle bodyA;
+    BodyHandle bodyB;
+    float restDistance;
+    float stiffness;
+};
+
+
+================================================================================
+2. THE UPRIGHT CAPSULE FAILURE (Slab-Clamping NaN Division Trap)
+================================================================================
+Location: Physics.cpp (checkCapsuleVsBox)
+Impact:   Characters clip through flat axis-aligned walls or crash with NaN state leaks.
+
+THE PROBLEM:
+Your character controller utilizes an axis-aligned capsule shape to resolve collisions against 
+static world-object OBB instances. The closest-point segment evaluation routine uses a slab-clamping 
+approach that relies on dividing by the dimension delta vector d:
+  float t1 = (boxMin[i] - A[i]) / d[i];
+For an upright player character capsule, the internal spine line segment is perfectly vertical. 
+This forces the horizontal delta channels (d.x and d.z) to equal exactly 0.0f. Your loop skips 
+these zero axes using a standard epsilon gate. 
+
+However, if your character runs along a flat surface where the segment matches a zero-length horizontal 
+trace (d.y == 0.0f), ALL THREE dimensions skip entirely. The parameter t defaults to 0.0f, pulling 
+segPt straight to A. This strips horizontal proximity tracking from the solver and allows characters 
+to pass through solid wall surfaces.
+
+THE ARCHITECTURAL FIX:
+Implement an analytical segment-to-box projection method that does not require division by zero-length 
+directional deltas. It evaluates perpendicular edge regions safely across all structural configurations.
+
+--- SUGGESTED CODE REFACTOR (Physics.cpp - checkCapsuleVsBox) ---
+
+static void closestSegmentAABB(const glm::vec3& A, const glm::vec3& B,
+                               const glm::vec3& boxMin, const glm::vec3& boxMax,
+                               glm::vec3& outSegPt, glm::vec3& outBoxPt) {
+    glm::vec3 d = B - A;
+    float dLenSq = glm::dot(d, d);
+
+    if (dLenSq < 1e-7f) {
+        outSegPt = A;
+        outBoxPt = glm::clamp(A, boxMin, boxMax);
+        return;
+    }
+
+    // Step 1: Project the bounding box midpoint onto the line trace segment parameter space
+    glm::vec3 boxCenter = (boxMin + boxMax) * 0.5f;
+    float t = glm::dot(boxCenter - A, d) / dLenSq;
+    t = glm::clamp(t, 0.0f, 1.0f);
+
+    glm::vec3 candidateSegPt = A + d * t;
+    glm::vec3 candidateBoxPt = glm::clamp(candidateSegPt, boxMin, boxMax);
+
+    // Step 2: Re-project using the clamped target to capture accurate perpendicular edge offsets
+    t = glm::dot(candidateBoxPt - A, d) / dLenSq;
+    t = glm::clamp(t, 0.0f, 1.0f);
+
+    outSegPt = A + d * t;
+    outBoxPt = glm::clamp(outSegPt, boxMin, boxMax);
+}
+
+
+================================================================================
+3. THE EXPLODING HINGE COMPOUNDING INVERSION (Double Rotation Anchor Bug)
+================================================================================
+Location: AdvancedConstraints.h / AdvancedConstraints.cpp (HingeConstraint::solve)
+Impact:   Joint snapping / High kinetic velocity explosions / Rotational jitter.
+
+THE PROBLEM:
+Inside HingeConstraint::solve, the relative anchor transformations and world-space positions 
+are evaluated using this sequence:
+  glm::vec3 localAnchorA = anchor - bodyA->position;
+  glm::vec3 worldAnchorA = bodyA->position + (bodyA->rotation * localAnchorA);
+For rigid body joint constraints, localAnchor vectors must represent a fixed position calculated 
+inside the body's local coordinate frame at initialization. In your solver, subtracting world-space 
+coordinates leaves localAnchorA in world space. Multiplying this world delta by bodyA->rotation 
+applies a double-rotation distortion. The moment either body rotates, the joint locations skew 
+wildly, creating massive position errors that inject artificial energy into the solver.
+
+Furthermore, your effective rotational mass calculation mixes evaluation frames. It retrieves 
+the world inverse inertia tensor from getInverseInertiaTensor() (I^-1_world = R * I^-1_local * R^T) 
+but projects it against localCorrectionA (which has been transformed back into local space via 
+inverse rotation). This mismatch causes the constraint to under-correct or over-correct velocity adjustments.
+
+THE ARCHITECTURAL FIX:
+Ensure local anchors are cleanly cached or un-rotated before use. Perform all mass tensor projections 
+entirely within consistent world space boundaries.
+
+--- SUGGESTED CODE REFACTOR (AdvancedConstraints.cpp - HingeConstraint::solve) ---
+
+void HingeConstraint::solve(class PhysicsWorld &world, float dt)
+{
+    if (!bodyA || !bodyB) return;
+
+    // STEP 1: Position Constraint - Unified World Space Reconstruction
+    // Transform anchors safely into local space first (or look up from cached constructor variables)
+    glm::vec3 trueLocalAnchorA = glm::inverse(bodyA->rotation) * (anchor - bodyA->position);
+    glm::vec3 trueLocalAnchorB = glm::inverse(bodyB->rotation) * (anchor - bodyB->position);
+
+    glm::vec3 worldAnchorA = bodyA->position + (bodyA->rotation * trueLocalAnchorA);
+    glm::vec3 worldAnchorB = bodyB->position + (bodyB->rotation * trueLocalAnchorB);
+
+    glm::vec3 positionError = worldAnchorB - worldAnchorA;
+    float errorLength = glm::length(positionError);
+
+    if (errorLength > 0.001f) {
+        float massA = bodyA->isStatic ? 0.0f : bodyA->mass;
+        float massB = bodyB->isStatic ? 0.0f : bodyB->mass;
+        float totalMass = massA + massB;
+
+        if (totalMass > 0.0f) {
+            const float baumgarteFactor = 0.2f;
+            glm::vec3 positionCorrection = positionError * baumgarteFactor;
+
+            if (!bodyA->isStatic) bodyA->position += positionCorrection * (massB / totalMass);
+            if (!bodyB->isStatic) bodyB->position -= positionCorrection * (massA / totalMass);
+
+            // Re-evaluate world positions after linear shift
+            worldAnchorA = bodyA->position + (bodyA->rotation * trueLocalAnchorA);
+            worldAnchorB = bodyB->position + (bodyB->rotation * trueLocalAnchorB);
+        }
+    }
+
+    // STEP 2: Rotational Axis Alignment - Consistent Frame Multiplication
+    glm::vec3 worldHingeAxisA = bodyA->rotation * hingeAxis;
+    glm::vec3 worldHingeAxisB = bodyB->rotation * hingeAxis;
+
+    glm::vec3 crossProduct = glm::cross(worldHingeAxisA, worldHingeAxisB);
+    float dotProduct = glm::dot(worldHingeAxisA, worldHingeAxisB);
+    float angularError = atan2(glm::length(crossProduct), dotProduct);
+
+    if (glm::abs(angularError) > 0.001f) {
+        glm::vec3 correctionAxis = glm::normalize(crossProduct);
+
+        // Fetch standard world-space inverse inertia tensors from body classes
+        glm::mat3 invInertiaA = bodyA->isStatic ? glm::mat3(0.0f) : bodyA->getInverseInertiaTensor();
+        glm::mat3 invInertiaB = bodyB->isStatic ? glm::mat3(0.0f) : bodyB->getInverseInertiaTensor();
+
+        // Project entirely within World Space coordinates
+        float kA = bodyA->isStatic ? 0.0f : glm::dot(correctionAxis, invInertiaA * correctionAxis);
+        float kB = bodyB->isStatic ? 0.0f : glm::dot(correctionAxis, invInertiaB * correctionAxis);
+        float invEffectiveMass = kA + kB;
+
+        if (invEffectiveMass > 0.0001f) {
+            const float angularBaumgarte = 0.3f;
+            float impulseMagnitude = -(angularError * angularBaumgarte) / invEffectiveMass;
+
+            if (!bodyA->isStatic) bodyA->angularVelocity -= invInertiaA * correctionAxis * impulseMagnitude;
+            if (!bodyB->isStatic) bodyB->angularVelocity += invInertiaB * correctionAxis * impulseMagnitude;
+        }
+    }
+
+    // STEP 3: Hinge Limits Evaluation
+    if (useLimits) {
+        float currentAngle = GetCurrentAngle();
+        if (currentAngle < lowerLimit) {
+            applyAngularCorrection(worldHingeAxisA, worldHingeAxisB, (lowerLimit - currentAngle));
+        } else if (currentAngle > upperLimit) {
+            applyAngularCorrection(worldHingeAxisA, worldHingeAxisB, (upperLimit - currentAngle));
+        }
+    }
+}
+
+
+================================================================================
+4. THE EPA POLYTOPE COLLAPSE (Simplex Reference Winding Defect)
+================================================================================
+Location: EPA.cpp
+Impact:   Objects violently shoot through walls or clip below floors during deep overlaps.
+
+THE PROBLEM:
+Inside your expanding polytope routine, face normal vectors are oriented relative to an isolated 
+reference node:
+  if (glm::dot(f.normal, vertices[ref]) > f.distance) { ... normal = -normal; }
+When GJK returns highly flattened, thin, or nearly degenerate simplex boundaries (which happens 
+constantly when shapes settle into floor junctions), this reference vertex drifts due to numeric 
+rounding errors. This causes your logic to flip valid outward normals inward through the core. 
+The algorithm then expands inward, creating false penetration measurements that throw bodies 
+out of bounds.
+
+THE ARCHITECTURAL FIX:
+Base face winding and side selection on the unified spatial centroid of the tetrahedron instead 
+of a single drifting index node.
+
+--- SUGGESTED CODE REFACTOR (EPA.cpp) ---
+
+// Replace the simplex orientation verification block with this centroid-balanced method:
+glm::vec3 tetrahedronCentroid(0.0f);
+for (int idx = 0; idx < 4; ++idx) {
+    tetrahedronCentroid += vertices[idx];
+}
+tetrahedronCentroid *= 0.25f;
+
+// Verify face winding using the collective inner reference core:
+if (glm::dot(f.normal, tetrahedronCentroid - vertices[a]) > 0.0f) {
+    f.normal = -f.normal;
+    f.distance = -f.distance;
+    std::swap(f.v[0], f.v[1]); // Ensure standard CCW geometric triangulation tracking
+}
+
+================================================================================
+SUMMARY OF CHANGES COMPLETE
+================================================================================

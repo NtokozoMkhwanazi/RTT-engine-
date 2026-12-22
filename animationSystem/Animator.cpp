@@ -13,44 +13,33 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <chrono>
+#include <fstream>
+#include <iomanip>
+
+static inline double AnimDbgNowMs() {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::high_resolution_clock::now().time_since_epoch())
+        .count();
+}
+
+// Adds elapsed time to an accumulator when the scope exits (works with early
+// returns). Optional call counter.
+struct AnimDbgScope {
+    double* accum;
+    int* count;
+    double t0;
+    AnimDbgScope(double* a, int* c = nullptr)
+        : accum(a), count(c), t0(AnimDbgNowMs()) {}
+    ~AnimDbgScope() {
+        if (accum) *accum += AnimDbgNowMs() - t0;
+        if (count) (*count)++;
+    }
+};
 
 // No local normalization - use canonical NormalizeBoneName from BoneName.h
 
 // ============================================================
-// Helper Functions for Matrix Blending
-// ============================================================
-
-/**
- * Decompose a matrix into translation, rotation, and scale
- */
-static void decomposeMatrix(const glm::mat4& matrix, glm::vec3& translation, glm::quat& rotation, glm::vec3& scale) {
-    glm::vec3 skew;
-    glm::vec4 perspective;
-    glm::decompose(matrix, scale, rotation, translation, skew, perspective);
-}
-
-/**
- * Compose a matrix from translation, rotation, and scale
- */
-static glm::mat4 composeMatrix(const glm::vec3& translation, const glm::quat& rotation, const glm::vec3& scale) {
-    glm::mat4 matrix = glm::mat4(1.0f);
-    matrix = glm::translate(matrix, translation);
-    matrix *= glm::mat4_cast(rotation);
-    matrix = glm::scale(matrix, scale);
-    return matrix;
-}
-
-/**
- * Blend two TRS values (fast - no matrix operations)
- */
-static Animator::BoneTRS BlendTRS(const Animator::BoneTRS& a, const Animator::BoneTRS& b, float t) {
-    Animator::BoneTRS result;
-    result.translation = glm::mix(a.translation, b.translation, t);
-    result.rotation = glm::normalize(glm::slerp(a.rotation, b.rotation, t));
-    result.scale = glm::mix(a.scale, b.scale, t);
-    return result;
-}
-
 // ============================================================
 // Animator Implementation
 // ============================================================
@@ -105,6 +94,7 @@ Animator::Animator(const Skeleton *skel)
     // Initialize caching system
     cachedAnimationTimes.reserve(10);
     cachedBoneTransforms.reserve(10);
+    profileRing.resize(kProfileRingSize);
 }
 
 void Animator::Play(Animation *anim)
@@ -171,11 +161,16 @@ void Animator::BlendTo(Animation *anim, float duration)
             activeAnimations[i].targetWeight = 1.0f;
             activeAnimations[i].blendDuration = duration;
             activeAnimations[i].blendProgress = 0.0f;
-            // Reduce other animations
+            // Reduce other animations. Reset blendProgress too: these layers
+            // have usually finished their fade-IN (progress == 1.0), and the
+            // weight loop snaps to targetWeight when progress >= 1 - so
+            // without this reset the outgoing clip vanished in a single frame
+            // (hard cut) instead of fading over `duration`.
             for (auto& other : activeAnimations) {
                 if (other.animation != anim) {
                     other.targetWeight = 0.0f;
                     other.blendDuration = duration;
+                    other.blendProgress = 0.0f;
                 }
             }
             return;
@@ -194,11 +189,14 @@ void Animator::BlendTo(Animation *anim, float duration)
         activeAnimations.emplace_back(anim, 0.0f, duration);
         activeAnimations.back().targetWeight = 1.0f;
 
-        // Reduce weight of existing animations
+        // Reduce weight of existing animations. Reset blendProgress so a
+        // layer that already completed its fade-IN actually ramps OUT over
+        // `duration` instead of snapping to zero on the next update.
         for (auto& layer : activeAnimations) {
             if (layer.animation != anim) {
                 layer.targetWeight = 0.0f;
                 layer.blendDuration = duration;
+                layer.blendProgress = 0.0f;
             }
         }
     }
@@ -249,6 +247,20 @@ void Animator::Update(float dt)
     debugForceIdentityScale = false;
     lastDeltaTime = dt;
 
+    // ---- Debug profiler: start a new measured frame ----
+    ++dbgFrameId;
+    dbgRawEvalAccumMs = 0.0;
+    dbgFinalEvalAccumMs = 0.0;
+    dbgPelvisAccumMs = 0.0;
+    dbgRevalAccumMs = 0.0;
+    dbgFootIKAccumMs = 0.0;
+    dbgSolveLegAccumMs = 0.0;
+    dbgEvalCalls = 0;
+    dbgEvalCacheHits = 0;
+    dbgSolveLegCalls = 0;
+    dbgRevalCalls = 0;
+    const double dbgUpdateStart = AnimDbgNowMs();
+
     // Save historical frame tracking positions
     prevBoneWorldPos = currBoneWorldPos;
 
@@ -288,7 +300,10 @@ void Animator::Update(float dt)
     // Execute a clean, unpolluted evaluation pass across the node tree.
     // This populates globalBoneMatrices with the pristine animated pose
     // (no IK, no ankle offsets, no pelvis drop).
-    evaluateBoneMatrices();
+    {
+        AnimDbgScope sc(&dbgRawEvalAccumMs);
+        evaluateBoneMatrices();
+    }
 
     // Capture the complete raw bone matrices (positions AND rotations)
     // for SolveLegIK's local-frame conversion. SolveLegIK needs the bone's
@@ -324,13 +339,19 @@ void Animator::Update(float dt)
     // hipWorld positions are in the same world-space coordinate frame as the
     // IK target positions, preventing the coordinate-space mismatch that
     // caused the 1-frame pelvis/IK race condition.
-    CalculatePelvisAdjustment(dt, latestModelMatrix);
+    {
+        AnimDbgScope sc(&dbgPelvisAccumMs);
+        CalculatePelvisAdjustment(dt, latestModelMatrix);
+    }
 
     // 4. EXECUTE FINAL SYSTEM REVALIDATION
     // Force a cache reset and evaluate final bone matrix outputs
     // using the updated pelvis crouch and active IK targets.
     cacheValid = false;
-    evaluateBoneMatrices();
+    {
+        AnimDbgScope sc(&dbgFinalEvalAccumMs);
+        evaluateBoneMatrices();
+    }
 
     // Populate actual final mesh positions for the renderer
     currBoneWorldPos.resize(globalBoneMatrices.size());
@@ -360,6 +381,9 @@ void Animator::Update(float dt)
                 return layer.weight < 0.001f && layer.targetWeight < 0.001f;
             }),
         activeAnimations.end());
+
+    dbgUpdateAccumMs = AnimDbgNowMs() - dbgUpdateStart;
+    CaptureDebugProfile();
 }
 
 // ------------------------------------------------------------------
@@ -372,6 +396,7 @@ void Animator::Update(float dt)
 void Animator::evaluateBoneMatrices()
 {
     if (!skeleton || skeleton->bones.empty()) return;
+    dbgEvalCalls++;
 
     // Initialize matrices
     finalBoneMatrices.assign(skeleton->bones.size(), glm::mat4(1.0f));
@@ -413,6 +438,7 @@ void Animator::evaluateBoneMatrices()
 
         if (canUseCache)
         {
+            dbgEvalCacheHits++;
             // Use cached transforms
             for (size_t boneIdx = 0; boneIdx < skeleton->bones.size(); ++boneIdx)
             {
@@ -426,7 +452,6 @@ void Animator::evaluateBoneMatrices()
         {
             // Calculate total weight for normalization
             float totalWeight = 0.0f;
-            int dominantLayerIdx = -1;
 
             for (const auto& layer : activeAnimations)
             {
@@ -448,7 +473,6 @@ void Animator::evaluateBoneMatrices()
                 {
                     // Single animation case - straightforward
                     EvaluateNode(skeleton->rootNode, glm::mat4(1.0f), activeAnimations[0].animation, activeAnimations[0].time);
-                    dominantLayerIdx = 0;
                 }
                 else if (activeAnimations.size() > 1)
                 {
@@ -555,8 +579,6 @@ void Animator::evaluateBoneMatrices()
                             }
                         };
                         composeHierarchy(skeleton->rootNode, glm::mat4(1.0f));
-
-                        dominantLayerIdx = 0;
                     }
                     else
                     {
@@ -599,12 +621,12 @@ void Animator::evaluateBoneMatrices()
 
 // ------------------------------------------------------------------
 // RevalidateIK — re-evaluate the skeleton with the freshly computed
-// ikRotations / ikOffsets from UpdateFootIK, so the visual pose
-// matches the IK solve in the SAME frame.  Called by
-// AnimatedCharacter after matcher->ApplyFootIK().
+// ikRotations from UpdateFootIK, so the visual pose matches the IK solve
+// in the SAME frame. Called by AnimatedCharacter after UpdateFootIK().
 // ------------------------------------------------------------------
 void Animator::RevalidateIK()
 {
+    AnimDbgScope dbgScope(&dbgRevalAccumMs, &dbgRevalCalls);
     // Force cache invalidation — ikRotations changed but the cache
     // key (animation time + pelvis drop) may not reflect that.
     cacheValid = false;
@@ -735,38 +757,9 @@ void Animator::RevalidateIK()
         EvaluateNode(skeleton->rootNode, glm::mat4(1.0f), current, animatorTime);
     }
 
-    // [debug] Verify visual knee matches IK solve
-    static int dbgReval = 0;
-    if (dbgReval < 2000) {
-        dbgReval++;
-        int lt = footIKSettings.leftUpLegBone;
-        int ls = footIKSettings.leftLegBone;
-        int lf = footIKSettings.leftFootBone;
-        if (lt >= 0 && lt < (int)globalBoneMatrices.size() &&
-            ls >= 0 && ls < (int)globalBoneMatrices.size() &&
-            lf >= 0 && lf < (int)globalBoneMatrices.size()) {
-            glm::vec3 h = glm::vec3(globalBoneMatrices[lt][3]);
-            glm::vec3 k = glm::vec3(globalBoneMatrices[ls][3]);
-            glm::vec3 a = glm::vec3(globalBoneMatrices[lf][3]);
-            glm::vec3 hk = h - k;
-            glm::vec3 ak = a - k;
-            float knee = acosf(glm::clamp(glm::dot(hk, ak) / (glm::length(hk) * glm::length(ak)), -1.0f, 1.0f));
-            if (glm::degrees(knee) < 140.0f) {  // only print when knee is too low
-                static int revIKCount = 0;
-                if (revIKCount < 5) {
-                    revIKCount++;
-                    bool thighNonId = (size_t)lt < ikRotations.size() && ikRotations[lt][0][0] < 0.999f;
-                    bool shinNonId = (size_t)ls < ikRotations.size() && ikRotations[ls][0][0] < 0.999f;
-                    std::cout << "[RevalidateIK] visualKnee=" << glm::degrees(knee)
-                              << " thighNonId=" << (thighNonId?"YES":"no")
-                              << " shinNonId=" << (shinNonId?"YES":"no")
-                              << " lt=" << lt << " ls=" << ls << " lf=" << lf
-                              << " thighW=" << ikRotations[lt][3][0]
-                              << "\n";
-                }
-            }
-        }
-    }
+    // Refresh live telemetry from the freshly evaluated pose (this is the
+    // final rendered skeleton for the frame when called by the character).
+    CaptureDebugProfile();
 }
 
 void Animator::EvaluateNode(
@@ -837,10 +830,9 @@ void Animator::EvaluateNode(
 
     // ---- PELVIS HEIGHT ADJUSTMENT: inject the smoothed pelvis drop as a
     // local-Y translation on the Hips bone so it propagates down both leg
-    // chains (thigh → shin → ankle). Computed from the previous frame's IK
-    // targets in CalculatePelvisAdjustment, which runs after this evaluation
-    // step — so the drop is applied with a 1-frame lag, masked by the
-    // asymmetric smoothing (drop fast, rise slow).
+    // chains (thigh → shin → ankle). CalculatePelvisAdjustment runs BEFORE
+    // this (final) evaluation pass inside Update(), so the drop is in the
+    // pose the legs are solved against in the SAME frame — no 1-frame lag.
     if (node.boneIndex != -1 && ikWorldScale > 0.0f) {
         static int hipsBoneIdx = -2;
         if (hipsBoneIdx == -2) hipsBoneIdx = skeleton->GetBoneIndex("Hips");
@@ -1795,6 +1787,52 @@ void Animator::SetIKWorldScale(float scale)
     ikWorldScale = scale;
 }
 
+void Animator::ClearLegSolveTelemetry(bool isLeftLeg)
+{
+    LegDebugInfo& dl = isLeftLeg ? debugProfile.leftLeg : debugProfile.rightLeg;
+    dl.solveOk = false;
+    dl.reachClamped = false;
+    dl.softLimited = false;
+    dl.hitIKLimit = false;
+    dl.dampingActive = false;
+    dl.dampingFactor = 0.0f;
+    dl.dampingLagDeg = 0.0f;
+    dl.thighIkDeg = 0.0f;
+    dl.shinIkDeg = 0.0f;
+    dl.ankleOffsetModel = 0.0f;
+    dl.ankleOffsetWorldM = 0.0f;
+    dl.reachDeficit = 0.0f;
+}
+
+// ============================================================
+// HEIGHT-SCALED IK CAPS
+// ============================================================
+void Animator::SetCharacterHeight(float heightMeters)
+{
+    characterHeightM = (std::isfinite(heightMeters) && heightMeters > 0.05f)
+                           ? heightMeters : 0.0f;
+    debugProfile.characterHeightM = characterHeightM;
+    debugProfile.pelvisDropCap = GetPelvisDropCap();
+}
+
+float Animator::GetHeightScale() const
+{
+    if (characterHeightM <= 0.0f) return 1.0f;
+    return glm::clamp(characterHeightM / 1.8f, 0.25f, 2.0f);
+}
+
+float Animator::GetPelvisDropCap() const
+{
+    float legCap = glm::min(dynamicLeftLegLength, dynamicRightLegLength) * 0.4f;
+    if (!(legCap > 0.0f)) legCap = 0.12f;
+    // 0.12 m at the 1.8 m reference height. Scales linearly with the actor so a
+    // short/big character never sinks its pelvis proportionally too far.
+    const float heightCap = (characterHeightM > 0.0f)
+                                ? characterHeightM * (0.12f / 1.8f)
+                                : 0.12f;
+    return glm::min(legCap, heightCap);
+}
+
 // ============================================================
 // PELVIS HEIGHT ADJUSTMENT (knee-bend stretch fix)
 // ============================================================
@@ -1821,9 +1859,11 @@ void Animator::CacheLegLengths()
     // model units to world metres. Multiply by ikWorldScale so the cached
     // reach radii match the world-space distances computed in
     // CalculatePelvisAdjustment (which transforms through modelMatrix).
-    // FIX (forAnime.txt Fix 1): Account for visualScale (0.7f) so the cached
-    // leg lengths match the actual rendered skeleton, not the raw bone lengths.
-    const float scaleFactor = (ikWorldScale > 0.0f) ? (ikWorldScale * 0.7f) : 1.0f;
+    // The model matrix already carries the full editor/import scale via
+    // ikWorldScale, so no extra hand-tuned multiplier belongs here. The old
+    // hardcoded * 0.7f corrupted the reach math for any other character scale
+    // (the pelvis solver then miscalculated on over-extended legs).
+    const float scaleFactor = (ikWorldScale > 0.0f) ? ikWorldScale : 1.0f;
     int lt = footIKSettings.leftUpLegBone;
     int ls = footIKSettings.leftLegBone;
     int lf = footIKSettings.leftFootBone;
@@ -1881,7 +1921,8 @@ void Animator::CalculatePelvisAdjustment(float dt, const glm::mat4& modelMatrix)
 
     if (!footIKSettings.enabled || !skeleton || dt <= 0.0f) {
         // No IK active — smoothly release any residual pelvis drop back to 0.
-        currentPelvisDropY = glm::mix(currentPelvisDropY, 0.0f, 10.0f * dt);
+        currentPelvisDropY = glm::mix(currentPelvisDropY, 0.0f,
+                                      1.0f - std::exp(-10.0f * dt));
         return;
     }
 
@@ -1891,8 +1932,8 @@ void Animator::CalculatePelvisAdjustment(float dt, const glm::mat4& modelMatrix)
     // 175-degree hyper-extension limit — that keeps knees permanently
     // micro-bent (anatomically correct) and eliminates the "locked-straight"
     // look on flat ground.
-    float leftMaxReach  = dynamicLeftLegLength  * 0.95f;
-    float rightMaxReach = dynamicRightLegLength * 0.95f;
+    float leftMaxReach  = dynamicLeftLegLength  * glm::clamp(footIKSettings.pelvisReachFactor, 0.5f, 1.0f);
+    float rightMaxReach = dynamicRightLegLength * glm::clamp(footIKSettings.pelvisReachFactor, 0.5f, 1.0f);
 
     float leftDeficit  = 0.0f;
     float rightDeficit = 0.0f;
@@ -1927,15 +1968,30 @@ void Animator::CalculatePelvisAdjustment(float dt, const glm::mat4& modelMatrix)
     // rise slowly (avoids the stomp/jerk when recovering). This kills the
     // lag-and-stretch look.
     float blendSpeed = (targetDrop > currentPelvisDropY) ? 25.0f : 10.0f;
-    currentPelvisDropY = glm::mix(currentPelvisDropY, targetDrop, blendSpeed * dt);
+    // Exponential (not blendSpeed*dt) so a long frame cannot extrapolate the
+    // mix past the target and make the hips overshoot/pump.
+    dbgLastPelvisRate = blendSpeed;
+    dbgLastPelvisAlpha = 1.0f - std::exp(-blendSpeed * dt);
+    currentPelvisDropY = glm::mix(currentPelvisDropY, targetDrop, dbgLastPelvisAlpha);
 
-    // Cap the crouch so the pelvis never sinks into the floor.
-    float absoluteMaxCrouch = glm::min(dynamicLeftLegLength, dynamicRightLegLength) * 0.4f;
-    currentPelvisDropY = glm::clamp(currentPelvisDropY, 0.0f, absoluteMaxCrouch);
+    // Cap the crouch so the pelvis never sinks into the floor (height-scaled).
+    currentPelvisDropY = glm::clamp(currentPelvisDropY, 0.0f,
+                                    GetPelvisDropCap());
 }
+
+// Extract a pure rotation quaternion from a (possibly scaled) matrix. Defined
+// further down with the other IK solvers; declared here so the ankle-offset
+// frame conversion in UpdateFootIK can use it.
+static glm::quat QuatFromMat(const glm::mat4& m);
 
 void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMoving)
 {
+    AnimDbgScope dbgScope(&dbgFootIKAccumMs);
+    // SINGLE LEG-IK OWNER. This function is the only place that detects plants,
+    // locks feet, owns the pelvis drop and writes the leg IK rotations. The
+    // motion matcher no longer solves legs or keeps a second lock state; the
+    // caller only publishes the model matrix, terrain, floor and ground speed.
+
     // Save the previous frame's leg ikRotations BEFORE resetting, so SolveLegIK
     // can compute true "no-IK" bone matrices by undoing them. If we reset first,
     // gT_noIK = globalBoneMatrices * inverse(identity) = the OLD-IK matrix,
@@ -2025,11 +2081,28 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
         return;
     }
 
+    // This pass owns the leg solve; clear last frame's solver telemetry so a
+    // leg that is not solved this frame never reports a stale reach clamp or
+    // ankle residual.
+    ClearLegSolveTelemetry(true);
+    ClearLegSolveTelemetry(false);
+
+    // RAW POSE ONLY. Plant detection, anchors, reach and speed are measured on
+    // the no-IK, no-drop reference pose captured in Update(). Using the drawn
+    // (previous-frame IK) pose made the IK feed its own input: a stretched
+    // frame looked planted and kept the bad target alive.
+    const bool hasRawPose = !rawModelPositions.empty() &&
+                            rawModelPositions.size() == currBoneWorldPos.size();
+    auto animFootPos = [&](int bone) -> glm::vec3 {
+        if (hasRawPose) return rawModelPositions[bone];
+        return currBoneWorldPos[bone];
+    };
+
     float floorY = footIKSettings.floorHeight;
 
-    // DEBUG: Print foot IK status every 30 frames
-    static int debugFrame = 0;
-    bool printDebug = (++debugFrame % 30 == 0);
+    // Console logging is off by default; the editor UI reads the live
+    // AnimationDebugProfile telemetry instead of spamming stdout every frame.
+    const bool printDebug = false;
 
     if (printDebug) {
         std::cout << "[FootIK] floorY=" << floorY << " charPos.y≈" << (currBoneWorldPos.size() > 0 ? currBoneWorldPos[0].y : -1) << "\n";
@@ -2046,12 +2119,10 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
 
     // Update left foot IK
     if (leftFoot >= 0 && leftFoot < (int)currBoneWorldPos.size()) {
-        glm::vec3 footLocalPos = currBoneWorldPos[leftFoot];
-        glm::vec3 prevFootLocalPos = prevBoneWorldPos[leftFoot];
+        glm::vec3 footLocalPos = animFootPos(leftFoot);
         
         // Debug: Check for NaN before transform
         bool footValid = std::isfinite(footLocalPos.x) && std::isfinite(footLocalPos.y) && std::isfinite(footLocalPos.z);
-        bool modelValid = std::isfinite(modelMatrix[3].x) && std::isfinite(modelMatrix[3].y) && std::isfinite(modelMatrix[3].z);
         
         if (!footValid) {
             static int warnCount = 0;
@@ -2063,7 +2134,13 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
         }
         
         glm::vec3 footWorldPos = modelMatrix * glm::vec4(footLocalPos, 1.0f);
-        glm::vec3 prevFootPos = modelMatrix * glm::vec4(prevBoneWorldPos[leftFoot], 1.0f);
+        glm::vec3 prevFootPos = rawPrevFootValid ? rawPrevFootWorldL : footWorldPos;
+        rawPrevFootWorldL = footWorldPos;
+
+        // Terrain height under THIS foot (world x,z). The flat floorHeight left
+        // feet floating/sunk on heightmapped ground - only the tilt used the
+        // heightmap.
+        const float groundY = m_terrainFn ? m_terrainFn(footWorldPos.x, footWorldPos.z) : floorY;
 
         // Check if foot is near floor
         // How close the foot must be to the floor to even be *considered* for a
@@ -2072,15 +2149,13 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
         // so the wide band + low speed test false-locked swing feet mid-swing,
         // sticking them under a body that was already moving on (legs "trail")
         // and toggling on idle noise (jitter). 0.15 means only a foot that is
-        // actually contacting/almost-contacting the ground is eligible; the
-        // residual descent (up to maxIKDistance=0.2) is closed by the knee +
-        // ankle offset, so contact is caught cleanly.
-        float distToFloor = footWorldPos.y - floorY;
-        bool nearFloor = distToFloor < 0.15f && distToFloor > -0.1f;
+        // actually contacting/almost-contacting the ground is eligible.
+        float distToFloor = footWorldPos.y - groundY;
+        bool nearFloor = distToFloor < footIKSettings.nearFloorAbove && distToFloor > -footIKSettings.nearFloorBelow;
 
         // Check if foot is moving slowly (planted)
         float footSpeed = glm::length(footWorldPos - prevFootPos);
-        float plantThreshold = isMoving ? 0.08f : 0.05f;  // Higher threshold when moving
+        float plantThreshold = isMoving ? footIKSettings.plantSpeedMoving : footIKSettings.plantSpeedIdle;  // Higher threshold when moving
         bool isStationary = footSpeed < plantThreshold;
 
         // Only plant when the foot is NOT rising into its swing arc. A foot at
@@ -2125,8 +2200,11 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
             leftFootIK.isLocked = true;
             leftFootIK.contactConfirm = 0;
             leftFootIK.lockedPosition = footWorldPos;  // anim foot pos - for release / loop detection
+            leftFootIK.overStrideArmed = true;
+            leftFootIK.plantHeightOffset = (characterHeightM > 0.0f)
+                ? glm::clamp(footWorldPos.y - groundY, -0.2f, 0.4f) : 0.0f;
             leftFootIK.targetPosition = footWorldPos;
-            leftFootIK.targetPosition.y = floorY;        // plant the foot ON the terrain surface
+            leftFootIK.targetPosition.y = groundY + leftFootIK.plantHeightOffset;
             if (printDebug) std::cout << "[FootIK] LEFT: LOCKED @ y=" << footWorldPos.y << " (speed=" << footSpeed << ")\n";
         }
 
@@ -2137,6 +2215,15 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
         if (leftFootIK.isLocked) {
             leftFootIK.lockWeight = glm::min(1.0f, leftFootIK.lockWeight + dt * footIKSettings.footLockBlend);
             leftFootIK.timeSinceLock += dt;
+
+            // Keep the planted anchor on the terrain (same as the motion-matching
+            // path): re-sample under the stationary foot each frame so a height
+            // change/seam can't leave the foot floating above or sunk into it.
+            if (m_terrainFn) {
+                leftFootIK.targetPosition.y = glm::mix(
+                    leftFootIK.targetPosition.y,
+                    groundY + leftFootIK.plantHeightOffset, 1.0f - std::exp(-25.0f * dt));
+            }
 
             // Auto-release after a max lock duration only as a true safety net
             // for a stuck foot. The old 1.0s cap still fired mid-stance on slow
@@ -2151,9 +2238,9 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
             }
 
             // Release lock when foot moves up significantly from LOCKED position
-            float releaseThreshold = isMoving ? 0.12f : 0.08f;
+            float releaseThreshold = isMoving ? footIKSettings.liftReleaseMoving : footIKSettings.liftReleaseIdle;
             float distFromLock = footWorldPos.y - leftFootIK.lockedPosition.y;
-            if (distFromLock > releaseThreshold || (isMoving && footSpeed > 0.25f)) {
+            if (distFromLock > releaseThreshold || (isMoving && footSpeed > footIKSettings.liftSpeedRelease)) {
                 leftFootIK.isLocked = false;
                 if (printDebug) std::cout << "[FootIK] LEFT: Lift release (dy=" << distFromLock << " speed=" << footSpeed << ")\n";
             }
@@ -2171,18 +2258,19 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
             {
                 const int ltOs = footIKSettings.leftUpLegBone;
                 if (ltOs >= 0 && ltOs < (int)currBoneWorldPos.size() && dynamicLeftLegLength > 0.0f) {
-                    glm::vec3 hipW = glm::vec3(modelMatrix * glm::vec4(currBoneWorldPos[ltOs], 1.0f));
-                    float pelvisDeltaY = currentPelvisDropY - prevPelvisDropY;
-                    hipW.y -= pelvisDeltaY;  // final-frame hip (this frame's crouch applied)
+                    // RAW hip (no IK, no drop): the pelvis drop can lower the hip by
+                    // at most GetPelvisDropCap(). An anchor farther than the leg +
+                    // that cap can never be reached, so the lock is dropped instead
+                    // of holding the leg at its extension limit forever. No isMoving
+                    // gate: a stale anchor can stick while standing still too.
+                    glm::vec3 hipW = glm::vec3(modelMatrix * glm::vec4(animFootPos(ltOs), 1.0f));
                     float hipToFoot = glm::length(hipW - leftFootIK.targetPosition);
-                    float maxBridge = dynamicLeftLegLength + 0.5f * footIKSettings.maxIKDistance;
-                    // Fire ONCE per over-reach (armed flag), so a sustained lean past
-                    // the foot on a sharp turn doesn't churn lock->release->relock.
-                    if (isMoving && hipToFoot > maxBridge && leftFootIK.overStrideArmed) {
+                    float maxBridge = dynamicLeftLegLength * footIKSettings.overStrideReachFactor + GetPelvisDropCap() + footIKSettings.overStrideMargin;
+                    // the foot doesn't churn lock->release->relock.
+                    if (hipToFoot > maxBridge && leftFootIK.overStrideArmed) {
                         leftFootIK.isLocked = false;
                         leftFootIK.lockWeight = 0.0f;
                         leftFootIK.ankleOffset = glm::vec3(0.0f);
-                        leftFootIK.ankleOffsetSmoothed = glm::vec3(0.0f);
                         leftFootIK.contactConfirm = 0;
                         leftFootIK.overStrideArmed = false;  // re-armed when hip returns within reach
                         if (printDebug) std::cout << "[FootIK] LEFT: Over-stride release (hip->foot=" << hipToFoot << " > reach=" << maxBridge << ")\n";
@@ -2220,62 +2308,18 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
                 }
             }
             if (!bent) {
-                // Fallback (no leg bones / solve failed): pure ankle translate -
-                // the verified foot-planting behaviour, applied as a MODEL-SPACE
-                // translate (ankleOffset) with the world->model conversion so the
-                // foot actually reaches the floor instead of moving 1/ikWorldScale.
-                glm::vec3 targetPos = leftFootIK.targetPosition;
-                glm::vec3 currentPos = footWorldPos;
-                glm::vec3 offset = targetPos - currentPos;
-                if (glm::length(offset) > footIKSettings.maxIKDistance) {
-                    offset = glm::normalize(offset) * footIKSettings.maxIKDistance;
-                }
-                glm::vec3 modelOffset = (ikWorldScale > 0.0f) ? offset / ikWorldScale : offset;
-                leftFootIK.ankleOffset = modelOffset * ikWeight;
+                // No thigh/shin bones (or a degenerate solve): the leg cannot be
+                // bent, and the ankle is NEVER translated. Stay on the animation
+                // pose instead of stretching the foot off the shin.
+                leftFootIK.ankleOffset = glm::vec3(0.0f);
             }
         } else {
             leftFootIK.ankleOffset = glm::vec3(0.0f);
         }
-
-        // Plant the ankle INSTANTLY when the leg actually reaches the floor
-        // (the residual ankleOffset is small — a legit contact), so the foot
-        // drops straight to the ground with NO float. Only the LARGE
-        // over-extension / transition spike (ankleOffset beyond half the IK
-        // budget — a stale foot target on a motion-match switch, or the hip
-        // yanked away from a planted foot) is smoothed, which kills the
-        // single-frame stretch pull without ever letting the foot lag the
-        // ground after a normal plant. (Snapping the small offset is what made
-        // the foot read as "mis-positioned on the leg" under the old uniform
-        // 3.0 m/s rate-limit on every plant.)
-        {
-            float ankleMagModel = glm::length(leftFootIK.ankleOffset);
-            // ankleMagModel is in MODEL space (cm), but maxIKDistance is a
-            // WORLD-m budget (0.2 m). Convert via ikWorldScale (cm->m) so the
-            // gate actually fires on a normal plant: ankle <= ~half the IK
-            // budget snaps instantly (no 3 m/s lag on quick turns), while a
-            // genuine over-extension / transition spike (>half budget) still
-            // smooths. (Previously the raw 0.1 vs cm-magnitude almost never
-            // snapped -> the ankle was always rate-limited, lagging ~2 frames
-            // on sharp turns and micro-jittering the planted foot.)
-            float snapBudgetModel = (ikWorldScale > 0.0f)
-                ? (0.5f * footIKSettings.maxIKDistance / ikWorldScale)
-                : 0.5f * footIKSettings.maxIKDistance;
-            if (ankleMagModel <= snapBudgetModel) {
-                // Leg reached the target (foot flat on the ground): snap, no lag.
-                leftFootIK.ankleOffsetSmoothed = leftFootIK.ankleOffset;
-            } else {
-                // Over-extension / transition spike: soften the instant jump.
-                float maxStepWorld = footIKSettings.ankleOffsetMaxSpeed * dt;
-                // FIX (forAnime.txt Fix 1): Scale by visualScale (0.7f) so the
-                // step velocity cap matches the actual rendered mesh scale.
-                float maxStepModel = (ikWorldScale > 0.0f) ? (maxStepWorld / (ikWorldScale * 0.7f)) : maxStepWorld;
-                glm::vec3 delta = leftFootIK.ankleOffset - leftFootIK.ankleOffsetSmoothed;
-                float dl = glm::length(delta);
-                if (dl > maxStepModel && maxStepModel > 0.0f) delta *= (maxStepModel / dl);
-                leftFootIK.ankleOffsetSmoothed += delta;
-            }
-            leftFootIK.ankleOffset = leftFootIK.ankleOffsetSmoothed;
-        }
+        // Rigid chain: the ankle residual is always zero. The target is clamped
+        // to the leg's reach inside SolveLegIK, so the foot can never stretch
+        // away from the shin.
+        leftFootIK.ankleOffset = glm::vec3(0.0f);
 
         // Ground-normal foot tilt (todo Part 3, Option A): sample the terrain
         // heightfield around the planted foot, derive the slope normal, and
@@ -2315,12 +2359,10 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
             // Over-stride metric (for diagnostics): hip->planted-target distance
             // vs the leg's max bridge. Fires the velocity-robust release only
             // while isMoving and past maxBridge.
-            float hipToFootL = -1.0f, maxBridgeL = -1.0f;
+            float hipToFootL = -1.0f;
             if (lt >= 0 && lt < (int)currBoneWorldPos.size() && dynamicLeftLegLength > 0.0f) {
                 glm::vec3 hW = glm::vec3(modelMatrix * glm::vec4(currBoneWorldPos[lt], 1.0f));
-                hW.y -= (currentPelvisDropY - prevPelvisDropY);
                 hipToFootL = glm::length(hW - leftFootIK.targetPosition);
-                maxBridgeL = dynamicLeftLegLength + 0.5f * footIKSettings.maxIKDistance;
             }
             std::cout << "[FootIK Debug] LEFT: pos=(" << footWorldPos.x << "," << footWorldPos.y << "," << footWorldPos.z
                       << ") speed=" << footSpeed << " locked=" << (leftFootIK.isLocked ? "YES" : "NO")
@@ -2329,7 +2371,7 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
                       << " ankleOffY_m=" << (leftFootIK.ankleOffset.y * ikWorldScale)
                       << " knee=" << kneeDeg
                       << " cc=" << leftFootIK.contactConfirm
-                      << " hip2foot=" << hipToFootL << " reach=" << maxBridgeL
+                      << " hip2foot=" << hipToFootL
                       << " target=(" << leftFootIK.targetPosition.x << "," << leftFootIK.targetPosition.y << "," << leftFootIK.targetPosition.z
                       << ")\n";
         }
@@ -2337,14 +2379,18 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
 
     // Update right foot IK (same logic)
     if (rightFoot >= 0 && rightFoot < (int)currBoneWorldPos.size()) {
-        glm::vec3 footWorldPos = modelMatrix * glm::vec4(currBoneWorldPos[rightFoot], 1.0f);
-        glm::vec3 prevFootPos = modelMatrix * glm::vec4(prevBoneWorldPos[rightFoot], 1.0f);
+        glm::vec3 footWorldPos = modelMatrix * glm::vec4(animFootPos(rightFoot), 1.0f);
+        glm::vec3 prevFootPos = rawPrevFootValid ? rawPrevFootWorldR : footWorldPos;
+        rawPrevFootWorldR = footWorldPos;
 
-        float distToFloor = footWorldPos.y - floorY;
-        bool nearFloor = distToFloor < 0.15f && distToFloor > -0.1f;  // close-to-ground contact only (see left foot)
+        // Terrain height under this foot (see left foot).
+        const float groundY = m_terrainFn ? m_terrainFn(footWorldPos.x, footWorldPos.z) : floorY;
+
+        float distToFloor = footWorldPos.y - groundY;
+        bool nearFloor = distToFloor < footIKSettings.nearFloorAbove && distToFloor > -footIKSettings.nearFloorBelow;  // close-to-ground contact only (see left foot)
 
         float footSpeed = glm::length(footWorldPos - prevFootPos);
-        float plantThreshold = isMoving ? 0.08f : 0.05f;
+        float plantThreshold = isMoving ? footIKSettings.plantSpeedMoving : footIKSettings.plantSpeedIdle;
         bool isStationary = footSpeed < plantThreshold;
 
         // Don't lock a foot that is rising into its swing arc - the apex of a
@@ -2381,14 +2427,24 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
             rightFootIK.isLocked = true;
             rightFootIK.contactConfirm = 0;
             rightFootIK.lockedPosition = footWorldPos;  // anim foot pos - for release / loop detection
+            rightFootIK.overStrideArmed = true;
+            rightFootIK.plantHeightOffset = (characterHeightM > 0.0f)
+                ? glm::clamp(footWorldPos.y - groundY, -0.2f, 0.4f) : 0.0f;
             rightFootIK.targetPosition = footWorldPos;
-            rightFootIK.targetPosition.y = floorY;       // plant the foot ON the terrain surface
+            rightFootIK.targetPosition.y = groundY + rightFootIK.plantHeightOffset;
             if (printDebug) std::cout << "[FootIK] RIGHT: LOCKED @ y=" << footWorldPos.y << " (speed=" << footSpeed << ")\n";
         }
 
         if (rightFootIK.isLocked) {
             rightFootIK.lockWeight = glm::min(1.0f, rightFootIK.lockWeight + dt * footIKSettings.footLockBlend);
             rightFootIK.timeSinceLock += dt;
+
+            // Keep the planted anchor on the terrain (see left foot).
+            if (m_terrainFn) {
+                rightFootIK.targetPosition.y = glm::mix(
+                    rightFootIK.targetPosition.y,
+                    groundY + rightFootIK.plantHeightOffset, 1.0f - std::exp(-25.0f * dt));
+            }
 
             if (rightFootIK.timeSinceLock > 3.0f && isMoving) {
                 rightFootIK.isLocked = false;
@@ -2397,9 +2453,9 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
             }
 
             // Release lock when foot moves up significantly from LOCKED position
-            float releaseThreshold = isMoving ? 0.12f : 0.08f;
+            float releaseThreshold = isMoving ? footIKSettings.liftReleaseMoving : footIKSettings.liftReleaseIdle;
             float distFromLock = footWorldPos.y - rightFootIK.lockedPosition.y;
-            if (distFromLock > releaseThreshold || (isMoving && footSpeed > 0.25f)) {
+            if (distFromLock > releaseThreshold || (isMoving && footSpeed > footIKSettings.liftSpeedRelease)) {
                 rightFootIK.isLocked = false;
                 if (printDebug) std::cout << "[FootIK] RIGHT: Lift release (dy=" << distFromLock << " speed=" << footSpeed << ")\n";
             }
@@ -2408,16 +2464,13 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
             {
                 const int rtOs = footIKSettings.rightUpLegBone;
                 if (rtOs >= 0 && rtOs < (int)currBoneWorldPos.size() && dynamicRightLegLength > 0.0f) {
-                    glm::vec3 hipW = glm::vec3(modelMatrix * glm::vec4(currBoneWorldPos[rtOs], 1.0f));
-                    float pelvisDeltaY = currentPelvisDropY - prevPelvisDropY;
-                    hipW.y -= pelvisDeltaY;
+                    glm::vec3 hipW = glm::vec3(modelMatrix * glm::vec4(animFootPos(rtOs), 1.0f));  // raw hip (see left foot)
                     float hipToFoot = glm::length(hipW - rightFootIK.targetPosition);
-                    float maxBridge = dynamicRightLegLength + 0.5f * footIKSettings.maxIKDistance;
-                    if (isMoving && hipToFoot > maxBridge && rightFootIK.overStrideArmed) {
+                    float maxBridge = dynamicRightLegLength * footIKSettings.overStrideReachFactor + GetPelvisDropCap() + footIKSettings.overStrideMargin;
+                    if (hipToFoot > maxBridge && rightFootIK.overStrideArmed) {
                         rightFootIK.isLocked = false;
                         rightFootIK.lockWeight = 0.0f;
                         rightFootIK.ankleOffset = glm::vec3(0.0f);
-                        rightFootIK.ankleOffsetSmoothed = glm::vec3(0.0f);
                         rightFootIK.contactConfirm = 0;
                         rightFootIK.overStrideArmed = false;
                         if (printDebug) std::cout << "[FootIK] RIGHT: Over-stride release (hip->foot=" << hipToFoot << " > reach=" << maxBridge << ")\n";
@@ -2453,44 +2506,15 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
                 }
             }
             if (!bent) {
-                // Fallback (no leg bones / solve failed): pure ankle translate.
-                glm::vec3 targetPos = rightFootIK.targetPosition;
-                glm::vec3 currentPos = footWorldPos;
-                glm::vec3 offset = targetPos - currentPos;
-                if (glm::length(offset) > footIKSettings.maxIKDistance) {
-                    offset = glm::normalize(offset) * footIKSettings.maxIKDistance;
-                }
-                glm::vec3 modelOffset = (ikWorldScale > 0.0f) ? offset / ikWorldScale : offset;
-                rightFootIK.ankleOffset = modelOffset * ikWeight;
+                // No thigh/shin bones (or a degenerate solve): stay on the
+                // animation pose; the ankle is never translated (see left foot).
+                rightFootIK.ankleOffset = glm::vec3(0.0f);
             }
         } else {
             rightFootIK.ankleOffset = glm::vec3(0.0f);
         }
-
-        // Snap the ankle to the floor on a normal plant / lift, smooth only the
-        // over-extension spike (see left foot comment for the full rationale).
-        {
-            float ankleMagModel = glm::length(rightFootIK.ankleOffset);
-            // See left foot: maxIKDistance is world-m, ankleMagModel is model (cm);
-            // divide by ikWorldScale so the snap gate matches units and the foot
-            // plants instantly on a normal contact (only the >half-budget spike smooths).
-            float snapBudgetModel = (ikWorldScale > 0.0f)
-                ? (0.5f * footIKSettings.maxIKDistance / ikWorldScale)
-                : 0.5f * footIKSettings.maxIKDistance;
-            if (ankleMagModel <= snapBudgetModel) {
-                rightFootIK.ankleOffsetSmoothed = rightFootIK.ankleOffset;
-            } else {
-                float maxStepWorld = footIKSettings.ankleOffsetMaxSpeed * dt;
-                // FIX (forAnime.txt Fix 1): Scale by visualScale (0.7f) so the
-                // step velocity cap matches the actual rendered mesh scale.
-                float maxStepModel = (ikWorldScale > 0.0f) ? (maxStepWorld / (ikWorldScale * 0.7f)) : maxStepWorld;
-                glm::vec3 delta = rightFootIK.ankleOffset - rightFootIK.ankleOffsetSmoothed;
-                float dl = glm::length(delta);
-                if (dl > maxStepModel && maxStepModel > 0.0f) delta *= (maxStepModel / dl);
-                rightFootIK.ankleOffsetSmoothed += delta;
-            }
-            rightFootIK.ankleOffset = rightFootIK.ankleOffsetSmoothed;
-        }
+        // Rigid chain: ankle residual is always zero (see left foot).
+        rightFootIK.ankleOffset = glm::vec3(0.0f);
 
         // Ground-normal foot tilt (todo Part 3, Option A) — see left foot.
         if (m_terrainFn && rightFoot >= 0 && rightFoot < (int)ikFootTilt.size()) {
@@ -2514,12 +2538,10 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
                 if (Lth > 1e-4f && Lsh > 1e-4f)
                     kneeDeg = glm::degrees(acosf(glm::clamp(glm::dot(thighD, shinD) / (Lth * Lsh), -1.0f, 1.0f)));
             }
-            float hipToFootR = -1.0f, maxBridgeR = -1.0f;
+            float hipToFootR = -1.0f;
             if (rt >= 0 && rt < (int)currBoneWorldPos.size() && dynamicRightLegLength > 0.0f) {
                 glm::vec3 hW = glm::vec3(modelMatrix * glm::vec4(currBoneWorldPos[rt], 1.0f));
-                hW.y -= (currentPelvisDropY - prevPelvisDropY);
                 hipToFootR = glm::length(hW - rightFootIK.targetPosition);
-                maxBridgeR = dynamicRightLegLength + 0.5f * footIKSettings.maxIKDistance;
             }
             std::cout << "[FootIK Debug] RIGHT: pos=(" << footWorldPos.x << "," << footWorldPos.y << "," << footWorldPos.z
                       << ") speed=" << footSpeed << " locked=" << (rightFootIK.isLocked ? "YES" : "NO")
@@ -2528,19 +2550,21 @@ void Animator::UpdateFootIK(float dt, const glm::mat4& modelMatrix, bool isMovin
                       << " ankleOffY_m=" << (rightFootIK.ankleOffset.y * ikWorldScale)
                       << " knee=" << kneeDeg
                       << " cc=" << rightFootIK.contactConfirm
-                      << " hip2foot=" << hipToFootR << " reach=" << maxBridgeR
+                      << " hip2foot=" << hipToFootR
                       << " target=(" << rightFootIK.targetPosition.x << "," << rightFootIK.targetPosition.y << "," << rightFootIK.targetPosition.z
                       << ")\n";
         }
     }
 
-    // Apply IK offsets - SET not ADD (we cleared them at frame start)
+    // Apply IK offsets - SET not ADD (we cleared them at frame start). Rigid
+    // chain: the offsets are always zero.
     if (leftFoot >= 0 && leftFoot < (int)ikOffsets.size()) {
-        ikOffsets[leftFoot] = leftFootIK.ankleOffset;
+        ikOffsets[leftFoot] = glm::vec3(0.0f);
     }
     if (rightFoot >= 0 && rightFoot < (int)ikOffsets.size()) {
-        ikOffsets[rightFoot] = rightFootIK.ankleOffset;
+        ikOffsets[rightFoot] = glm::vec3(0.0f);
     }
+    rawPrevFootValid = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -2674,6 +2698,7 @@ bool Animator::SolveLegIK(int thighBone, int shinBone, int ankleBone,
                           glm::vec3& outAnkleOffsetModel,
                           glm::vec3& outAnkleWorldEnd, glm::vec3& outKneeWorldEnd) const
 {
+    AnimDbgScope dbgSolveScope(&dbgSolveLegAccumMs, &dbgSolveLegCalls);
     outThighRot = glm::mat4(1.0f);
     outShinRot = glm::mat4(1.0f);
     outAnkleOffsetModel = glm::vec3(0.0f);
@@ -2687,75 +2712,76 @@ bool Animator::SolveLegIK(int thighBone, int shinBone, int ankleBone,
     if (ikWorldScale <= 0.0f) return false;
 
     // Determine left/right leg for rest-state damping selection downstream.
-    bool isLeftLeg = (shinBone == footIKSettings.leftLegBone);
+    const bool isRightBone = (shinBone == footIKSettings.rightLegBone) ||
+                             (ankleBone == footIKSettings.rightFootBone);
+    const bool isLeftBone  = (shinBone == footIKSettings.leftLegBone) ||
+                             (ankleBone == footIKSettings.leftFootBone);
+    const bool isLeftLeg = isLeftBone || !isRightBone;
 
-    // FIX (forAnime.txt Step B): Pull joint vectors directly from the
-    // globalBoneMatrices generated by the clean Update() pipeline. The old
-    // code reconstructed "no-IK" matrices via inverse(oldThighIk) etc., which
-    // introduced floating-point factorization errors (Un-Un-Do Matrix Bleed)
-    // that accumulated frame-to-frame and caused ankle oscillation. The clean
-    // reference pass in Update() already produces globalBoneMatrices with the
-    // correct IK state applied, so we read them directly.
-    glm::vec3 H = glm::vec3(modelMatrix * globalBoneMatrices[thighBone] * glm::vec4(0, 0, 0, 1.0f));
-    glm::vec3 K = glm::vec3(modelMatrix * globalBoneMatrices[shinBone]  * glm::vec4(0, 0, 0, 1.0f));
-    glm::vec3 A = glm::vec3(modelMatrix * globalBoneMatrices[ankleBone] * glm::vec4(0, 0, 0, 1.0f));
-
-    // REMOVED: float pelvisDeltaY calculations and joint position Y-shifts.
-    // The manual pelvisDeltaY shift subtracted from H, K, and A equally,
-    // which is mathematically wrong: K and A are children that rotate about
-    // H, not translate on world-Y. This distorted bone lengths L1/L2 and broke
-    // the law-of-cosines solve (leg stretching). The clean reference pass in
-    // Update() handles pelvis realignment automatically via
-    // prevPelvisDropY = currentPelvisDropY.
-
+    // FIX (leg oscillation): take the joint POSITIONS from the pristine no-IK
+    // reference pass (rawGlobalBoneMatrices) too, not from globalBoneMatrices.
+    // The final pass already has the previous frame's IK rotations baked in,
+    // so mixing those positions with the raw rotation base made every solve
+    // depend on the previous solve (feedback loop -> oscillation/jitter).
+    // If the raw reference is missing or degenerate (e.g. direct unit-test
+    // seeding), fall back to the current global matrices.
+    const bool rawOk = rawGlobalBoneMatrices.size() == globalBoneMatrices.size() &&
+                       (size_t)thighBone < rawGlobalBoneMatrices.size() &&
+                       (size_t)shinBone  < rawGlobalBoneMatrices.size() &&
+                       (size_t)ankleBone < rawGlobalBoneMatrices.size();
+    auto jointPos = [&](int bone) -> glm::vec3 {
+        if (rawOk)
+            return glm::vec3(modelMatrix * rawGlobalBoneMatrices[bone] * glm::vec4(0, 0, 0, 1.0f));
+        return glm::vec3(modelMatrix * globalBoneMatrices[bone] * glm::vec4(0, 0, 0, 1.0f));
+    };
+    glm::vec3 H = jointPos(thighBone);
+    glm::vec3 K = jointPos(shinBone);
+    glm::vec3 A = jointPos(ankleBone);
     float L1 = glm::length(K - H); // thigh length
     float L2 = glm::length(A - K); // shin length
+    if (rawOk && (L1 < 1e-4f || L2 < 1e-4f)) {
+        // Degenerate raw reference -> use the current globals instead.
+        H = glm::vec3(modelMatrix * globalBoneMatrices[thighBone] * glm::vec4(0, 0, 0, 1.0f));
+        K = glm::vec3(modelMatrix * globalBoneMatrices[shinBone]  * glm::vec4(0, 0, 0, 1.0f));
+        A = glm::vec3(modelMatrix * globalBoneMatrices[ankleBone] * glm::vec4(0, 0, 0, 1.0f));
+        L1 = glm::length(K - H);
+        L2 = glm::length(A - K);
+    }
     if (L1 < 1e-4f || L2 < 1e-4f) return false;
 
-    // UE phase 3 (non-elastic) + phase 2 (soft-extension) clamp on the
-    // hip->target distance, so an unreachable foot fully extends the leg to its
-    // max reach instead of stretching/popping the leg geometry. The residual
-    // foot->floor gap is then absorbed by the ankleOffset (capped at
-    // maxIKDistance below), never by elongating the bones.
+    // The raw pass is evaluated with pelvis drop = 0; the final pass (and the
+    // rendered skeleton) applies currentPelvisDropY to the Hips. Shift the
+    // solved joints by the SAME world drop so the hip the solver assumes and
+    // the hip that is drawn are identical (otherwise the leg bends/stretches
+    // to bridge the drop gap and oscillates on every sink change).
+    if (currentPelvisDropY != 0.0f) {
+        H.y -= currentPelvisDropY;
+        K.y -= currentPelvisDropY;
+        A.y -= currentPelvisDropY;
+    }
+
+    // Single soft-extension clamp on the hip->target distance. The old code ran
+    // two stacked exponential clamps (92% zone then 95% zone) which compressed
+    // the reach twice and left a permanent residual for the ankle offset to
+    // stretch over. One smooth zone + hard maxReach clamp is enough.
     glm::vec3 toTarget = targetWorld - H;
     float d = glm::length(toTarget);
-    // --- NON-LINEAR POSTURE SPRING RELAXER (Fix 2 from updated todo) ---
-    // When a joint is pushed beyond its geometric limit, clipping the math
-    // creates sharp data spikes. Instead of a hard clamp, we map the
-    // over-extension to a smooth transcendental decay curve that pulls the
-    // target back within native bounds while keeping the knee fluidly flexed.
-    // Begin padding at 92% extension; hard floor at 97%.
+    const float requestedDist = d;
     float totalLegLength = L1 + L2;
-    float softExtensionLimitStart = totalLegLength * 0.92f;
-    if (d > softExtensionLimitStart) {
-        float overextensionScaleZone = totalLegLength - softExtensionLimitStart;
-        // Smooth compression map: decelerates distance elongation toward zero
-        // asymptote, eliminating the sudden velocity shockwave that caused the
-        // 0.0486 m/s lock-breaking feedback loop.
-        d = softExtensionLimitStart +
-            overextensionScaleZone *
-                (1.0f - std::exp(-(d - softExtensionLimitStart) / overextensionScaleZone));
-        // Final safety floor: never let d pass 97% of total leg length so the
-        // knee always retains a mandatory 3% bend margin under deep loads.
-        if (d > (totalLegLength * 0.97f)) {
-            d = totalLegLength * 0.97f;
+    float maxReach = totalLegLength - 1e-4f;
+    bool softLimited = false;
+    bool reachClamped = false;
+    if (d > maxReach) reachClamped = true;
+    if (d > (maxReach * (1.0f - footIKSettings.softExtensionFactor)) &&
+        !footIKSettings.bAllowStretching) {
+        float softLimitStart = maxReach * (1.0f - footIKSettings.softExtensionFactor);
+        float scaleZone = maxReach - softLimitStart;
+        if (scaleZone > 1e-5f) {
+            d = softLimitStart + scaleZone *
+                    (1.0f - std::exp(-(d - softLimitStart) / scaleZone));
+            softLimited = true;
         }
     }
-    float maxReach = L1 + L2 - 1e-4f;
-    // UE phase 2 - Extension damping (soft-limiting): as d enters the last
-    // `softExtensionFactor` (5%) of max leg length, ease it toward maxReach with
-    // a non-linear exponential curve. Flat ground wants d == maxReach (knee
-    // -> 180, locked/snapping); this holds a microscopic knee bend instead.
-    // Knee-pop/stretch is worse on the larger 70%-scale bot, which hits full
-    // extension more often.
-    float softLimitStart = maxReach * (1.0f - footIKSettings.softExtensionFactor);
-    if (d > softLimitStart && !footIKSettings.bAllowStretching) {
-        float scaleZone = maxReach - softLimitStart; // == maxReach * softExtensionFactor
-        d = softLimitStart + scaleZone * (1.0f - std::exp(-(d - softLimitStart) / scaleZone));
-    }
-    // UE phase 3 - Non-elastic target clamp (no stretch): cap d at maxReach.
-    // bAllowStretching (off by default) instead scales the bone lengths
-    // uniformly by d/maxReach for a cartoony elastic stretch.
     if (d > maxReach) {
         if (footIKSettings.bAllowStretching) {
             float stretchRatio = d / maxReach;
@@ -2780,13 +2806,9 @@ bool Animator::SolveLegIK(int thighBone, int shinBone, int ankleBone,
         float Amin = (glm::pi<float>() - glm::radians(footIKSettings.ikKneeClampDeg)) * 0.5f;
         cosA = glm::min(cosA, cosf(Amin));
     }
-    // Never crouch the knee past ikMinKneeClampDeg (default 140deg): during
-    // force-release + re-lock (e.g. a 0.3m pose-switch discontinuity) the foot
-    // target can sit close enough to the hip that the bare two-bone solver
-    // folds the knee to 90-110°, producing the visible stretch+jitter. This
-    // floor on A keeps the knee in [ikMinKneeClampDeg, ikKneeClampDeg]; the
-    // ankleOffset residual (clamped by maxIKDistance) absorbs the remaining
-    // plant gap so the foot still contacts the floor.
+    // Never fold the knee past ikMinKneeClampDeg (default 20deg): the drawn
+    // knee is clamped to [ikMinKneeClampDeg, ikKneeClampDeg] below. The chain
+    // is rigid, so the ankle offset is always zero.
     {
         float Amax = (glm::pi<float>() - glm::radians(footIKSettings.ikMinKneeClampDeg)) * 0.5f;
         cosA = glm::max(cosA, cosf(Amax));
@@ -2805,128 +2827,50 @@ bool Animator::SolveLegIK(int thighBone, int shinBone, int ankleBone,
     // WORLD rotations: swing thigh about the hip, then shin about the knee.
     glm::quat Rthigh = SafeQuatFromTo(K - H, Ktarget - H);
     glm::vec3 A_thigh = H + glm::rotate(Rthigh, A - H);          // whole leg swung about the hip
-    glm::quat Rshin  = SafeQuatFromTo(A_thigh - Ktarget, Tgt - Ktarget);
+
+    // RENDERED KNEE BAND. Clamping the hip angle A above does NOT bound the
+    // angle that is actually drawn: the shin below is aimed straight at Tgt,
+    // so when Tgt is out of reach (or the thigh/shin lengths differ) the
+    // rendered knee keeps straightening to 180 deg even though A is clamped,
+    // and it can bend the wrong way when Ktarget lands on the far side of the
+    // target line. Clamp the ACTUAL knee angle (angle between H-Ktarget and
+    // A-Ktarget) to [ikMinKneeClampDeg, ikKneeClampDeg] by rotating the shin
+    // direction inside the knee plane. Inside the band this is a no-op (the
+    // shin still points at Tgt). Outside the band the ankle stops short of
+    // the target by up to |Tgt - A_final|, which the clamped ankle offset
+    // covers, and the knee can never go past ikKneeClampDeg (no 180 lock, no
+    // backward flip).
+    float minKneeDeg = glm::clamp(footIKSettings.ikMinKneeClampDeg, 1.0f, 179.0f);
+    float maxKneeDeg = glm::clamp(footIKSettings.ikKneeClampDeg, 1.0f, 179.5f);
+    if (minKneeDeg > maxKneeDeg) std::swap(minKneeDeg, maxKneeDeg);
+    glm::vec3 shinDir = Tgt - Ktarget;
+    float shinDirLen = glm::length(shinDir);
+    if (shinDirLen < 1e-5f) {
+        shinDir = A - K;
+        shinDirLen = glm::length(shinDir);
+    }
+    if (shinDirLen < 1e-5f) shinDir = glm::vec3(0.0f, -1.0f, 0.0f);
+    else shinDir /= shinDirLen;
+    // Direction from the knee back to the hip (thigh reversed).
+    glm::vec3 thighOut = H - Ktarget;
+    float thighOutLen = glm::length(thighOut);
+    if (thighOutLen < 1e-5f) thighOut = -dir;
+    else thighOut /= thighOutLen;
+    // Component of the shin direction inside the knee plane, toward the target.
+    glm::vec3 shinPerp = shinDir - thighOut * glm::dot(shinDir, thighOut);
+    float shinPerpLen = glm::length(shinPerp);
+    if (shinPerpLen > 1e-5f) {
+        shinPerp /= shinPerpLen;
+        float kneeDeg = glm::degrees(std::acos(glm::clamp(glm::dot(thighOut, shinDir), -1.0f, 1.0f)));
+        float clampedDeg = glm::clamp(kneeDeg, minKneeDeg, maxKneeDeg);
+        if (std::abs(clampedDeg - kneeDeg) > 1e-4f) {
+            const float clampedRad = glm::radians(clampedDeg);
+            shinDir = thighOut * std::cos(clampedRad) + shinPerp * std::sin(clampedRad);
+            shinDir = glm::normalize(shinDir);
+        }
+    }
+    glm::quat Rshin  = SafeQuatFromTo(A_thigh - Ktarget, shinDir);
     glm::vec3 A_final = Ktarget + glm::rotate(Rshin, A_thigh - Ktarget);
-
-    // Post-solve knee-angle clamp: the cosA clamp above controls the hip
-    // angle A, but the ACTUAL knee angle at Ktarget is governed by the
-    // two-rotation solve. When cosA is clamped, |Tgt-Ktarget| ≠ L2 (the
-    // law-of-cosines identity breaks), so A_final drifts from Tgt and the
-    // knee can still fold to < 110° even though cosA says "140°". Iteratively
-    // push Ktarget toward the straight-leg position until the measured
-    // knee angle meets the visual minimum, so the rendered leg never shows
-    // an extreme crouch. The ankleOffset residual absorbs the gap.
-    {
-        float minKneeRad = glm::radians(footIKSettings.ikMinKneeClampDeg);
-        glm::vec3 HmK = H - Ktarget;
-        glm::vec3 AmK = A_final - Ktarget;
-        float bentKnee = acosf(glm::clamp(glm::dot(HmK, AmK) /
-                                  (glm::length(HmK) * glm::length(AmK)), -1.0f, 1.0f));
-        static int dbgClamp = 0;
-        if (bentKnee < minKneeRad && cosA < 0.9995f) {
-            dbgClamp++;
-            if (dbgClamp < 5) {
-                std::cout << "[CLAMP_DEBUG] enter: cosA=" << cosA << " bentKnee=" << glm::degrees(bentKnee)
-                          << " L1=" << L1 << " L2=" << L2 << " d=" << d
-                          << " cosAmax=" << cosf((glm::pi<float>() - glm::radians(footIKSettings.ikMinKneeClampDeg)) * 0.5f)
-                          << "\n";
-            }
-            // Ktarget is currently too bent; march cosA toward 1.0 (unbend
-            // the knee) and re-solve until the knee angle meets the floor.
-            // Use binary search between cosA and 0.9999 for efficiency: each
-            // trial bisects the remaining interval, so 20 iterations give
-            // cosA precision of (1-cosA)/2^20 ≈ 1e-6 — more than enough.
-            float lo = cosA;
-            float hi = 0.9999f;
-            float bestCosA = cosA;
-            float bestKnee = bentKnee;
-            for (int it = 0; it < 20; ++it) {
-                float trialCosA = 0.5f * (lo + hi);
-                float trialSinA = sqrtf(glm::max(0.0f, 1.0f - trialCosA * trialCosA));
-                glm::vec3 Kt = H + dir * (L1 * trialCosA) + perp * (L1 * trialSinA);
-                glm::quat Rt = SafeQuatFromTo(K - H, Kt - H);
-                glm::vec3 At = H + glm::rotate(Rt, A - H);
-                glm::quat Rs = SafeQuatFromTo(At - Kt, Tgt - Kt);
-                glm::vec3 Af = Kt + glm::rotate(Rs, At - Kt);
-                glm::vec3 hmk = H - Kt;
-                glm::vec3 amk = Af - Kt;
-                float trialKnee = acosf(glm::clamp(glm::dot(hmk, amk) /
-                                                  (glm::length(hmk) * glm::length(amk)), -1.0f, 1.0f));
-                if (dbgClamp <= 5) {
-                    std::cout << "[CLAMP_DEBUG]   it=" << it << " cosA=" << trialCosA
-                              << " knee=" << glm::degrees(trialKnee) << "\n";
-                }
-                if (trialKnee >= minKneeRad) {
-                    // Accept and keep searching higher for a larger knee angle.
-                    bestCosA = trialCosA;
-                    bestKnee = trialKnee;
-                    cosA    = trialCosA;
-                    sinA    = trialSinA;
-                    Ktarget = Kt;
-                    Rthigh  = Rt;
-                    A_thigh = At;
-                    Rshin   = Rs;
-                    A_final = Af;
-                    lo = trialCosA;  // try to push even higher
-                } else {
-                    // Trial didn't reach 140°. Track the best (highest) knee.
-                    if (trialKnee > bestKnee) {
-                        bestKnee = trialKnee;
-                        bestCosA = trialCosA;
-                    }
-                    hi = trialCosA;  // need more cosA (more straight)
-                }
-            }
-            // Fallback: if no trial reached the minimum knee angle (geometry
-            // makes 140° physically impossible because the foot target is
-            // closer to the hip than the leg length), accept the trial with
-            // the HIGHEST knee angle found (closest to the minimum).
-            if (bestKnee < minKneeRad) {
-                float trialSinA = sqrtf(glm::max(0.0f, 1.0f - bestCosA * bestCosA));
-                glm::vec3 Kt = H + dir * (L1 * bestCosA) + perp * (L1 * trialSinA);
-                glm::quat Rt = SafeQuatFromTo(K - H, Kt - H);
-                glm::vec3 At = H + glm::rotate(Rt, A - H);
-                glm::quat Rs = SafeQuatFromTo(At - Kt, Tgt - Kt);
-                glm::vec3 Af = Kt + glm::rotate(Rs, At - Kt);
-                cosA    = bestCosA;
-                sinA    = trialSinA;
-                Ktarget = Kt;
-                Rthigh  = Rt;
-                A_thigh = At;
-                Rshin   = Rs;
-                A_final = Af;
-            }
-            if (dbgClamp <= 5) {
-                std::cout << "[CLAMP_DEBUG] exit: finalKnee=" << glm::degrees(bentKnee)
-                          << " finalCosA=" << cosA << "\n";
-            }
-            dbgClamp++;
-        }
-        if (dbgClamp > 994 && dbgClamp <= 996) {
-            std::cout << "[CLAMP_DEBUG] exit: finalKnee=" << glm::degrees(bentKnee)
-                      << " finalCosA=" << cosA << "\n";
-        }
-    }
-
-    // [debug] - one-shot solver diagnostics: reachability + bent knee angle.
-    static int dbgN = 0;
-    dbgN++;
-    if (dbgN < 3) {
-        glm::vec3 toTarget = targetWorld - H;
-        float dd = glm::length(toTarget);
-        float maxReach = L1 + L2;
-        float animKnee = acosf(glm::clamp(glm::dot(K - H, A - K) / (L1 * L2), -1.0f, 1.0f));
-        float bentKnee = acosf(glm::clamp(glm::dot(H - Ktarget, A_final - Ktarget) /
-                                          (glm::length(H - Ktarget) * glm::length(A_final - Ktarget)), -1.0f, 1.0f));
-        std::cout << "[SolveLegIK] dbgN="<<dbgN<<" thigh="<<thighBone<<" shin="<<shinBone<<" ankle="<<ankleBone
-                  << " L1="<<L1<<" L2="<<L2<<" d="<<dd<<" maxReach="<<maxReach
-                  << " reach="<<(dd<=maxReach?"YES":"NO")
-                  << " animKnee="<<glm::degrees(animKnee)
-                  << " bentKnee="<<glm::degrees(bentKnee)
-                  << " A_final.y="<<A_final.y<<" tgt.y="<<targetWorld.y
-                  << " noIK_fix=yes"
-                  << "\n";
-    }
 
     // Convert the world swings into each bone's LOCAL frame. The eval applies
     // ikRotation as  globalBoneMatrices[b] * ikRotation  (model space), so the
@@ -2942,32 +2886,13 @@ bool Animator::SolveLegIK(int thighBone, int shinBone, int ankleBone,
     outThighRot = glm::mat4_cast(glm::inverse(qT_world) * Rthigh * qT_world);
     outShinRot  = glm::mat4_cast(glm::inverse(qS_after) * Rshin * qS_after);
 
-    // [debug] Check Rshin and outShinRot
-    if (dbgN < 3) {
-        float rshinAngle = glm::angle(Rshin);
-        float outShinAngle = glm::angle(glm::quat_cast(outShinRot));
-        std::cout << "[SolveLegIK] Rshin_angle=" << glm::degrees(rshinAngle)
-                  << " outShin_angle=" << glm::degrees(outShinAngle)
-                  << " qS_after_w=" << qS_after.w
-                  << " qT_world_w=" << qT_world.w
-                  << "\n";
-    }
 
-    // Residual ankle translate (world -> model) for exact floor contact.
-    // ~0 when the target is reachable (the knee bend places the foot). When the
-    // floor target is UNREACHABLE (foot yanked down past the leg's length), an
-    // unbounded ankleOffset here would drag the ankle past the joint limit and
-    // STRETCH the fully-extended leg. Clamp the ankle travel to maxIKDistance
-    // (the per-leg "max distance the foot can reach" budget) and let the
-    // two-bone knee bend carry the rest - the leg extends to its max reach
-    // instead of elastically stretching. This is the knob `maxIKDistance` was
-    // added for and was never applied.
-    glm::vec3 ankleWorldDelta = targetWorld - A_final;
-    const float dd = glm::length(ankleWorldDelta);
-    if (dd > footIKSettings.maxIKDistance) {
-        ankleWorldDelta *= (footIKSettings.maxIKDistance / dd);
-    }
-    outAnkleOffsetModel = glm::vec3(glm::inverse(modelMatrix) * glm::vec4(ankleWorldDelta, 0.0f));
+    // RIGID CHAIN. The foot is NEVER translated off the shin. The target was
+    // clamped to the reachable sphere above and the knee angle is bounded to
+    // [minKnee, maxKnee], so the ankle lands on the target whenever the target
+    // is reachable and stops at the knee limit otherwise. No ankle residual is
+    // emitted: a translation here is the leg stretch the old code produced.
+    outAnkleOffsetModel = glm::vec3(0.0f);
     outAnkleWorldEnd = A_final;
     outKneeWorldEnd = Ktarget;
 
@@ -2980,30 +2905,99 @@ bool Animator::SolveLegIK(int thighBone, int shinBone, int ankleBone,
     // rotations to kill the high-frequency torque noise so the standing pose is
     // glass-smooth. During locomotion the filter is bypassed (no lag /
     // foot-dragging).
-    static glm::quat dampedThighQuatL(1.0f, 0.0f, 0.0f, 0.0f);
-    static glm::quat dampedShinQuatL(1.0f, 0.0f, 0.0f, 0.0f);
-    static glm::quat dampedThighQuatR(1.0f, 0.0f, 0.0f, 0.0f);
-    static glm::quat dampedShinQuatR(1.0f, 0.0f, 0.0f, 0.0f);
+    // Per-instance (member) state, not function-static: statics are shared by
+    // every character in the scene and never reset when a foot unlocks.
+    bool dampingActive = false;
+    float dampingFactor = 0.0f;
+    float dampingLagDeg = 0.0f;
     if (footIKSettings.restDampingEnabled) {
-        float dampingFactor = 10.0f * lastDeltaTime;
-        if (isLeftLeg) {
-            dampedThighQuatL = glm::slerp(dampedThighQuatL,
-                                           glm::quat_cast(outThighRot), dampingFactor);
-            dampedShinQuatL  = glm::slerp(dampedShinQuatL,
-                                           glm::quat_cast(outShinRot),  dampingFactor);
-            outThighRot = glm::mat4_cast(dampedThighQuatL);
-            outShinRot  = glm::mat4_cast(dampedShinQuatL);
+        // Frame-rate independent: 10*dt exceeds 1.0 on a slow frame and makes
+        // slerp extrapolate past the target rotation.
+        glm::quat solvedThigh = glm::quat_cast(outThighRot);
+        glm::quat solvedShin  = glm::quat_cast(outShinRot);
+        glm::quat& dampedThigh = isLeftLeg ? dampedThighQuatL : dampedThighQuatR;
+        glm::quat& dampedShin  = isLeftLeg ? dampedShinQuatL  : dampedShinQuatR;
+
+        // STANDSTILL GATE: this envelope exists only to hide sub-degree chatter
+        // when the character is not moving. Applied during locomotion it lagged
+        // the solve by ~6 frames at walk/jog pace, and because the residual
+        // ankle offset is applied unfiltered, that lag rendered as a stretched /
+        // late leg below the pelvis that only showed up at slow speeds (a run's
+        // correction is near identity, so its lag was invisible).
+        float standstill = glm::clamp(1.0f - ikMotionSpeed / 0.05f, 0.0f, 1.0f);
+        dbgLastStandstill = standstill;
+        dampingFactor =
+            (1.0f - std::exp(-10.0f * lastDeltaTime)) * standstill;
+
+        if (dampingFactor > 0.0f) {
+            dampedThigh = glm::slerp(dampedThigh, solvedThigh, dampingFactor);
+            dampedShin  = glm::slerp(dampedShin,  solvedShin,  dampingFactor);
+            outThighRot = glm::mat4_cast(dampedThigh);
+            outShinRot  = glm::mat4_cast(dampedShin);
+            dampingLagDeg = glm::degrees(glm::angle(dampedThigh * glm::inverse(solvedThigh)));
+            dampingActive = true;
         } else {
-            dampedThighQuatR = glm::slerp(dampedThighQuatR,
-                                           glm::quat_cast(outThighRot), dampingFactor);
-            dampedShinQuatR  = glm::slerp(dampedShinQuatR,
-                                           glm::quat_cast(outShinRot),  dampingFactor);
-            outThighRot = glm::mat4_cast(dampedThighQuatR);
-            outShinRot  = glm::mat4_cast(dampedShinQuatR);
+            // Moving: pass the solve through untouched and keep the damping
+            // history on the current pose so a later standstill starts fresh.
+            dampedThigh = solvedThigh;
+            dampedShin  = solvedShin;
+        }
+    }
+
+    // Publish per-leg solve telemetry for the editor UI.
+    {
+        LegDebugInfo& dl = isLeftLeg ? debugProfile.leftLeg : debugProfile.rightLeg;
+        dl.solveOk = true;
+        dl.solveCalls++;
+        dl.targetWorld = targetWorld;
+        dl.solveD = d;
+        dl.solveMaxReach = L1 + L2;
+        dl.reachClamped = reachClamped;
+        dl.softLimited = softLimited;
+        dl.thighIkDeg = glm::degrees(glm::angle(glm::quat_cast(outThighRot)));
+        dl.shinIkDeg = glm::degrees(glm::angle(glm::quat_cast(outShinRot)));
+        dl.ankleOffsetModel = 0.0f;
+        dl.ankleOffsetWorldM = 0.0f;
+        dl.reachDeficit = glm::max(0.0f, requestedDist - (L1 + L2));
+        dl.dampingActive = dampingActive;
+        dl.dampingFactor = dampingFactor;
+        dl.dampingLagDeg = dampingLagDeg;
+        const bool hitLimit = reachClamped;
+        dl.hitIKLimit = hitLimit;
+        if (hitLimit) {
+            dl.limitHitFrames++;
+            // Rate-limited warning (once per second per leg) so the console is
+            // not flooded while the leg is pinned at its limit.
+            const double now = AnimDbgNowMs();
+            double& lastWarn = isLeftLeg ? ikLimitWarnLastMsL : ikLimitWarnLastMsR;
+            int& warnCount = isLeftLeg ? ikLimitWarnCountL : ikLimitWarnCountR;
+            if (now - lastWarn > 1000.0) {
+                lastWarn = now;
+                warnCount++;
+                std::cout << "[FootIK WARNING] " << (isLeftLeg ? "Left" : "Right")
+                          << " leg reached the IK limit (" << warnCount << "x): "
+                          << "reach clamped: requested=" << requestedDist
+                          << " maxReach=" << (L1 + L2)
+                          << " deficit=" << glm::max(0.0f, requestedDist - (L1 + L2))
+                          << " height=" << characterHeightM << "m)\n";
+            }
         }
     }
 
     return true;
+}
+
+void Animator::ResetLegIKDamping(bool isLeftLeg)
+{
+    // Called when a foot releases into the swing phase so the next plant starts
+    // from the freshly solved rotation instead of stale damping history.
+    if (isLeftLeg) {
+        dampedThighQuatL = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+        dampedShinQuatL  = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        dampedThighQuatR = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+        dampedShinQuatR  = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    }
 }
 
 // ---- Debug: check for extreme knee bends ----
@@ -3013,34 +3007,11 @@ bool Animator::DebugSolveLegIK(int thighBone, int shinBone, int ankleBone,
                                glm::vec3& outAnkleOffsetModel,
                                glm::vec3& outAnkleWorldEnd, glm::vec3& outKneeWorldEnd) const
 {
-    bool result = SolveLegIK(thighBone, shinBone, ankleBone, modelMatrix, targetWorld,
-                             outThighRot, outShinRot, outAnkleOffsetModel,
-                             outAnkleWorldEnd, outKneeWorldEnd);
-    if (!result) return false;
-
-    // Use the SAME H as SolveLegIK (currBoneWorldPos, old-IK) for consistency.
-    // The kneeDeg here measures the desired knee at Ktarget/A_final, matching
-    // what the iterative clamp sees.
-    glm::vec3 H = glm::vec3(modelMatrix * glm::vec4(currBoneWorldPos[thighBone], 1.0f));
-    glm::vec3 K = outKneeWorldEnd;
-    glm::vec3 A = outAnkleWorldEnd;
-    glm::vec3 thighD = H - K;
-    glm::vec3 shinD  = A - K;
-    float Lth = glm::length(thighD), Lsh = glm::length(shinD);
-    if (Lth > 1e-4f && Lsh > 1e-4f) {
-        float kneeDeg = glm::degrees(acosf(glm::clamp(glm::dot(thighD, shinD) / (Lth * Lsh), -1.0f, 1.0f)));
-        if (kneeDeg < 170.0f) {
-            glm::vec3 toTarget = targetWorld - H;
-            float d = glm::length(toTarget);
-            std::cout << "[SOLVE_DEBUG] kneeDeg=" << kneeDeg << " d=" << d
-                      << " H=(" << H.x << "," << H.y << "," << H.z << ")"
-                      << " tgt=(" << targetWorld.x << "," << targetWorld.y << "," << targetWorld.z << ")"
-                      << " Ktarget=(" << K.x << "," << K.y << "," << K.z << ")"
-                      << " A_final=(" << A.x << "," << A.y << "," << A.z << ")"
-                      << " L1=" << Lth << " L2=" << Lsh << "\n";
-        }
-    }
-    return true;
+    // Telemetry now lives in AnimationDebugProfile; keep this wrapper quiet so
+    // it does not spam stdout every frame from the foot-IK loop.
+    return SolveLegIK(thighBone, shinBone, ankleBone, modelMatrix, targetWorld,
+                      outThighRot, outShinRot, outAnkleOffsetModel,
+                      outAnkleWorldEnd, outKneeWorldEnd);
 }
 
 void Animator::DebugDrawFootIK()
@@ -3053,4 +3024,735 @@ void Animator::DebugDrawFootIK()
                   << " | Right: locked=" << (rightFootIK.isLocked ? "YES" : "NO")
                   << " weight=" << rightFootIK.lockWeight << "\n";
     }
+}
+
+// ============================================================================
+// FULL ANIMATION DEBUG PROFILE / BENCHMARK
+// ============================================================================
+
+static int AnimDbgFindBone(const Skeleton* sk, std::initializer_list<const char*> names) {
+    if (!sk) return -1;
+    for (const char* n : names) {
+        int idx = sk->GetBoneIndex(n);
+        if (idx >= 0) return idx;
+    }
+    return -1;
+}
+
+void Animator::ResolveDebugBoneIndices() const
+{
+    if (dbgIdxHips != -2) return;
+    if (!skeleton) {
+        dbgIdxHips = -1;
+        return;
+    }
+    dbgIdxHips   = AnimDbgFindBone(skeleton, { "hips", "pelvis", "root" });
+    dbgIdxSpine  = AnimDbgFindBone(skeleton, { "spine2", "spine1", "spine3", "spine", "chest" });
+    dbgIdxChest  = AnimDbgFindBone(skeleton, { "chest", "spine2", "spine1", "spine" });
+    dbgIdxNeck   = AnimDbgFindBone(skeleton, { "neck", "neck1", "head" });
+    dbgIdxHead   = AnimDbgFindBone(skeleton, { "head", "neck" });
+
+    dbgIdxLArm     = AnimDbgFindBone(skeleton, { "leftarm", "leftupperarm", "upperarml", "lupperarm", "leftshoulder" });
+    dbgIdxLForearm = AnimDbgFindBone(skeleton, { "leftforearm", "leftlowerarm", "lowerarml", "lforearm" });
+    dbgIdxLHand    = AnimDbgFindBone(skeleton, { "lefthand", "handl", "lhand" });
+    dbgIdxRArm     = AnimDbgFindBone(skeleton, { "rightarm", "rightupperarm", "upperarmr", "rupperarm", "rightshoulder" });
+    dbgIdxRForearm = AnimDbgFindBone(skeleton, { "rightforearm", "rightlowerarm", "lowerarmr", "rforearm" });
+    dbgIdxRHand    = AnimDbgFindBone(skeleton, { "righthand", "handr", "rhand" });
+}
+
+static inline float AnimDbgQuatDeltaDeg(const glm::quat& prev, const glm::quat& cur)
+{
+    float dotv = glm::clamp(glm::abs(glm::dot(prev, cur)), 0.0f, 1.0f);
+    return glm::degrees(2.0f * std::acos(dotv));
+}
+
+void Animator::ResetDebugProfile()
+{
+    debugProfile = AnimationDebugProfile{};
+    dbgPushedFrame = ~0ull;
+    dbgHasPrevPose = false;
+    dbgHasPrevQ = false;
+    dbgLastPoseValid = false;
+    dbgLastQuatValid = false;
+    dbgIdxHips = -2;
+    dbgIdxSpine = -2; dbgIdxChest = -2; dbgIdxNeck = -2; dbgIdxHead = -2;
+    dbgIdxLArm = -2; dbgIdxLForearm = -2; dbgIdxLHand = -2;
+    dbgIdxRArm = -2; dbgIdxRForearm = -2; dbgIdxRHand = -2;
+    dbgRawEvalAccumMs = dbgFinalEvalAccumMs = dbgPelvisAccumMs = 0.0;
+    dbgRevalAccumMs = dbgFootIKAccumMs = dbgSolveLegAccumMs = dbgUpdateAccumMs = 0.0;
+    dbgEvalCalls = dbgEvalCacheHits = dbgSolveLegCalls = dbgRevalCalls = 0;
+    profileRingHead = 0;
+    profileRingCount = 0;
+    profileClock = 0.0f;
+    ikLimitWarnLastMsL = ikLimitWarnLastMsR = -1e9;
+    ikLimitWarnCountL = ikLimitWarnCountR = 0;
+}
+
+void Animator::CaptureDebugProfile() const
+{
+    if (dbgSuppressCapture) return;
+    if (!skeleton || skeleton->bones.empty() || globalBoneMatrices.empty()) return;
+    ResolveDebugBoneIndices();
+
+    AnimationDebugProfile& p = debugProfile;
+    const glm::mat4& model = latestModelMatrix;
+    const float dt = (lastDeltaTime > 1e-5f) ? lastDeltaTime : (1.0f / 60.0f);
+    const size_t nBones = globalBoneMatrices.size();
+
+    // ---- timings / general state ----
+    p.updateMs = static_cast<float>(dbgUpdateAccumMs);
+    p.rawEvalMs = static_cast<float>(dbgRawEvalAccumMs);
+    p.finalEvalMs = static_cast<float>(dbgFinalEvalAccumMs);
+    p.pelvisMs = static_cast<float>(dbgPelvisAccumMs);
+    p.revalidateMs = static_cast<float>(dbgRevalAccumMs);
+    p.footIKMs = static_cast<float>(dbgFootIKAccumMs);
+    p.solveLegIKMs = static_cast<float>(dbgSolveLegAccumMs);
+    p.evalCalls = dbgEvalCalls;
+    p.evalCacheHits = dbgEvalCacheHits;
+    p.solveLegIKCalls = dbgSolveLegCalls;
+    p.revalidateCalls = dbgRevalCalls;
+    p.dt = lastDeltaTime;
+    p.boneCount = static_cast<int>(skeleton->bones.size());
+    p.activeLayers = static_cast<int>(activeAnimations.size());
+    p.currentTime = animatorTime;
+    p.rootMotionSpeed = (dt > 1e-5f) ? glm::length(rootMotionDelta) / dt : 0.0f;
+    p.cacheValid = cacheValid;
+    p.cachingEnabled = useCaching;
+    p.footIKEnabled = footIKSettings.enabled;
+    p.restDampingStandstill = dbgLastStandstill;
+    p.pelvisDampingRate = dbgLastPelvisRate;
+    p.pelvisDampingAlpha = dbgLastPelvisAlpha;
+    p.characterHeightM = characterHeightM;
+    p.pelvisDropCap = GetPelvisDropCap();
+    p.nanDetected = false;
+
+    auto bonePos = [&](int idx) -> glm::vec3 {
+        if (idx < 0 || (size_t)idx >= nBones) return glm::vec3(0.0f);
+        return glm::vec3(model * globalBoneMatrices[idx] * glm::vec4(0, 0, 0, 1.0f));
+    };
+    auto boneRotQ = [&](int idx) -> glm::quat {
+        if (idx < 0 || (size_t)idx >= nBones) return glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+        return QuatFromMat(model * globalBoneMatrices[idx]);
+    };
+    auto checkFinite = [&](const glm::vec3& v) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) p.nanDetected = true;
+    };
+    auto kneeAngleDeg = [](const glm::vec3& H, const glm::vec3& K, const glm::vec3& A) -> float {
+        glm::vec3 a = H - K, b = A - K;
+        float la = glm::length(a), lb = glm::length(b);
+        if (la < 1e-5f || lb < 1e-5f) return 0.0f;
+        return glm::degrees(std::acos(glm::clamp(glm::dot(a, b) / (la * lb), -1.0f, 1.0f)));
+    };
+
+    // ---- legs (hip -> knee -> ankle -> foot) ----
+    auto fillLeg = [&](LegDebugInfo& d, int hipIdx, int kneeIdx, int ankleIdx,
+                       const FootIKState& st, const glm::vec3& prevAnkle,
+                       glm::vec3& outAnkle, float& prevKnee, glm::vec3& prevAxis) {
+        d.valid = (hipIdx >= 0 && kneeIdx >= 0 && ankleIdx >= 0 &&
+                   (size_t)hipIdx < nBones && (size_t)kneeIdx < nBones && (size_t)ankleIdx < nBones);
+        if (!d.valid) {
+            d.locked = st.isLocked;
+            d.lockWeight = st.lockWeight;
+            d.contactConfirm = st.contactConfirm;
+            return;
+        }
+        glm::vec3 H = bonePos(hipIdx);
+        glm::vec3 K = bonePos(kneeIdx);
+        glm::vec3 A = bonePos(ankleIdx);
+        checkFinite(H); checkFinite(K); checkFinite(A);
+
+        d.hipWorld = H;
+        d.kneeWorld = K;
+        d.ankleWorld = A;
+        d.thighLen = glm::length(K - H);
+        d.shinLen = glm::length(A - K);
+        d.totalLen = d.thighLen + d.shinLen;
+        glm::vec3 axis = A - H;
+        float axisLen = glm::length(axis);
+        d.legAxis = (axisLen > 1e-5f) ? axis / axisLen : glm::vec3(0.0f, -1.0f, 0.0f);
+
+        const bool dbgLocked = st.isLocked;
+        const float dbgWeight = st.lockWeight;
+        const glm::vec3 dbgTarget = st.targetPosition;
+        const bool hasTarget = dbgLocked || dbgWeight > 0.001f;
+        d.targetWorld = hasTarget ? dbgTarget : A;
+        d.hipToTarget = glm::length(d.targetWorld - H);
+        d.reachRatio = (d.totalLen > 1e-5f) ? (d.hipToTarget / d.totalLen) : 0.0f;
+        d.reachDeficit = glm::max(0.0f, d.hipToTarget - d.totalLen);
+        d.locked = dbgLocked;
+        d.lockWeight = dbgWeight;
+        d.contactConfirm = st.contactConfirm;
+        d.kneeDeg = kneeAngleDeg(H, K, A);
+        d.plantedErrorM = hasTarget ? glm::length(A - dbgTarget) : 0.0f;
+
+        // Rendered ankle residual (local translate -> world metres).
+        if (ankleIdx >= 0 && (size_t)ankleIdx < ikOffsets.size()) {
+            d.ankleOffsetModel = glm::length(ikOffsets[ankleIdx]);
+            d.ankleOffsetWorldM = d.ankleOffsetModel * ikWorldScale;
+        }
+
+        if (dbgHasPrevPose) {
+            d.kneeDeltaDeg = d.kneeDeg - prevKnee;
+            d.ankleDeltaM = glm::length(A - prevAnkle);
+            d.footSpeedMps = d.ankleDeltaM / dt;
+            float ad = glm::degrees(std::acos(glm::clamp(glm::dot(prevAxis, d.legAxis), -1.0f, 1.0f)));
+            d.axisDeltaDeg = ad;
+        }
+        d.kneeMinDeg = glm::min(d.kneeMinDeg, d.kneeDeg);
+        d.kneeMaxDeg = glm::max(d.kneeMaxDeg, d.kneeDeg);
+        if (d.solveCalls > 0 && d.kneeMinDeg > 900.0f) d.kneeMinDeg = d.kneeDeg;
+
+        // Anomaly counters (stretch / oscillation).
+        const float stretchNow = d.reachDeficit;
+        d.hitIKLimit = d.reachRatio > 1.001f;
+        if (d.reachRatio > 1.001f) {
+            d.stretchFrames++;
+            d.worstStretchM = glm::max(d.worstStretchM, stretchNow);
+        }
+        if (std::abs(d.kneeDeltaDeg) > 8.0f || d.axisDeltaDeg > 8.0f) {
+            d.jitterFrames++;
+            d.worstKneeDeltaDeg = glm::max(d.worstKneeDeltaDeg, std::abs(d.kneeDeltaDeg));
+        }
+
+        outAnkle = A;
+        prevKnee = d.kneeDeg;
+        prevAxis = d.legAxis;
+    };
+
+    // Delta reference: the FINAL pose of the previous frame. Capture runs twice
+    // per frame (Update before the IK pass, RevalidateIK after it), so the
+    // previous state is loaded from the last-capture snapshot of the previous
+    // frame here, instead of being overwritten by this frame's pre-IK capture.
+    if (dbgPushedFrame != dbgFrameId && dbgLastPoseValid) {
+        dbgPrevAnkleL = dbgLastAnkleL;
+        dbgPrevAnkleR = dbgLastAnkleR;
+        dbgPrevAxisL  = dbgLastAxisL;
+        dbgPrevAxisR  = dbgLastAxisR;
+        dbgPrevHips   = dbgLastHips;
+        dbgPrevKneeL  = dbgLastKneeL;
+        dbgPrevKneeR  = dbgLastKneeR;
+        dbgPrevElbowL = dbgLastElbowL;
+        dbgPrevElbowR = dbgLastElbowR;
+        dbgPrevPelvisDrop = dbgLastPelvisDrop;
+        dbgHasPrevPose = true;
+    }
+    if (dbgPushedFrame != dbgFrameId && dbgLastQuatValid) {
+        dbgPrevHipsQ  = dbgLastHipsQ;
+        dbgPrevSpineQ = dbgLastSpineQ;
+        dbgPrevNeckQ  = dbgLastNeckQ;
+        dbgPrevHandQL = dbgLastHandQL;
+        dbgPrevHandQR = dbgLastHandQR;
+        dbgHasPrevQ = true;
+    }
+
+    glm::vec3 nextAnkleL = dbgPrevAnkleL, nextAnkleR = dbgPrevAnkleR;
+    glm::vec3 prevAxisL = dbgPrevAxisL, prevAxisR = dbgPrevAxisR;
+    // fillLeg writes back the current knee into prevKnee: use locals so the
+    // previous-frame reference is not clobbered between the two captures.
+    float prevKneeL = dbgPrevKneeL, prevKneeR = dbgPrevKneeR;
+    fillLeg(p.leftLeg, footIKSettings.leftUpLegBone, footIKSettings.leftLegBone,
+            footIKSettings.leftFootBone, leftFootIK, dbgPrevAnkleL,
+            nextAnkleL, prevKneeL, prevAxisL);
+    fillLeg(p.rightLeg, footIKSettings.rightUpLegBone, footIKSettings.rightLegBone,
+            footIKSettings.rightFootBone, rightFootIK, dbgPrevAnkleR,
+            nextAnkleR, prevKneeR, prevAxisR);
+
+    // ---- hips / pelvis / spine / cervical ----
+    p.pelvisDropY = currentPelvisDropY;
+    p.pelvisDropVel = (currentPelvisDropY - dbgPrevPelvisDrop) / dt;
+    if (dbgIdxHips >= 0 && (size_t)dbgIdxHips < nBones) {
+        p.hipsValid = true;
+        glm::vec3 hipW = bonePos(dbgIdxHips);
+        checkFinite(hipW);
+        p.hipsWorld = hipW;
+        p.hipsHeightWorld = hipW.y;
+        if (dbgHasPrevPose) {
+            p.hipsJitterM = glm::length(hipW - dbgPrevHips);
+        }
+        if (dbgHasPrevQ) {
+            glm::quat qh = boneRotQ(dbgIdxHips);
+            p.hipsAngularVelDeg = AnimDbgQuatDeltaDeg(dbgPrevHipsQ, qh) / dt;
+        }
+    }
+    auto measureSpine = [&](int idx, bool& valid, float& bendDeg,
+                            float& angVelDeg, float& jitterDeg, const glm::quat& prevQ,
+                            float baseY) {
+        valid = (idx >= 0 && (size_t)idx < nBones);
+        if (!valid) return;
+        glm::vec3 pos = bonePos(idx);
+        checkFinite(pos);
+        glm::vec3 v = pos - p.hipsWorld;
+        float len = glm::length(v);
+        glm::vec3 up(0.0f, 1.0f, 0.0f);
+        if (len > 1e-5f) {
+            bendDeg = glm::degrees(std::acos(glm::clamp(glm::dot(v / len, up), -1.0f, 1.0f)));
+        }
+        if (dbgHasPrevQ) {
+            glm::quat q = boneRotQ(idx);
+            float deltaDeg = AnimDbgQuatDeltaDeg(prevQ, q);
+            jitterDeg = deltaDeg;
+            angVelDeg = deltaDeg / dt;
+        }
+        (void)baseY;
+    };
+    if (p.hipsValid) {
+        measureSpine(dbgIdxSpine, p.spineValid, p.spineBendDeg,
+                     p.spineAngularVelDeg, p.spineJitterDeg, dbgPrevSpineQ, p.hipsHeightWorld);
+        measureSpine(dbgIdxNeck, p.cervicalValid, p.cervicalBendDeg,
+                     p.cervicalAngularVelDeg, p.cervicalJitterDeg, dbgPrevNeckQ, p.hipsHeightWorld);
+    }
+
+    // ---- arms / hands ----
+    auto fillArm = [&](ArmDebugInfo& a, int armIdx, int foreIdx, int handIdx,
+                       const glm::vec3& prevHand, glm::quat& prevHandQ,
+                       float& prevElbow) {
+        a.valid = (armIdx >= 0 && foreIdx >= 0 && handIdx >= 0 &&
+                   (size_t)armIdx < nBones && (size_t)foreIdx < nBones &&
+                   (size_t)handIdx < nBones);
+        if (!a.valid) return;
+        glm::vec3 S = bonePos(armIdx);
+        glm::vec3 E = bonePos(foreIdx);
+        glm::vec3 Hd = bonePos(handIdx);
+        checkFinite(S); checkFinite(E); checkFinite(Hd);
+        a.shoulderWorld = S;
+        a.elbowWorld = E;
+        a.handWorld = Hd;
+        a.elbowDeg = kneeAngleDeg(S, E, Hd);
+        float L1 = glm::length(E - S), L2 = glm::length(Hd - E);
+        float total = L1 + L2;
+        a.armReachRatio = (total > 1e-5f) ? (glm::length(Hd - S) / total) : 0.0f;
+        if (dbgHasPrevPose) {
+            a.handDeltaM = glm::length(Hd - prevHand);
+            a.handSpeedMps = a.handDeltaM / dt;
+            a.elbowDeltaDeg = a.elbowDeg - prevElbow;
+        }
+        if (dbgHasPrevQ) {
+            glm::quat q = boneRotQ(handIdx);
+            float jd = AnimDbgQuatDeltaDeg(prevHandQ, q);
+            a.handJitterDeg = jd;
+            a.handAngularVelDeg = jd / dt;
+        }
+        prevElbow = a.elbowDeg;
+        prevHandQ = boneRotQ(handIdx);
+    };
+    glm::vec3 nextHandL = glm::vec3(0.0f), nextHandR = glm::vec3(0.0f);
+    (void)nextHandL; (void)nextHandR;
+    // Previous hand positions are tracked via p.leftArm.handWorld (captured below).
+    {
+        glm::vec3 prevHandL = dbgHasPrevPose ? dbgLastHandWorldL : glm::vec3(0.0f);
+        glm::vec3 prevHandR = dbgHasPrevPose ? dbgLastHandWorldR : glm::vec3(0.0f);
+        // Capture current positions first (fillArm needs prev, so compute into temp).
+        ArmDebugInfo newL, newR;
+        glm::quat prevQL = dbgPrevHandQL, prevQR = dbgPrevHandQR;
+        float prevElbowL = dbgPrevElbowL, prevElbowR = dbgPrevElbowR;
+        fillArm(newL, dbgIdxLArm, dbgIdxLForearm, dbgIdxLHand,
+                prevHandL, prevQL, prevElbowL);
+        fillArm(newR, dbgIdxRArm, dbgIdxRForearm, dbgIdxRHand,
+                prevHandR, prevQR, prevElbowR);
+        newL.solveCalls = p.leftArm.solveCalls;
+        newR.solveCalls = p.rightArm.solveCalls;
+        p.leftArm = newL;
+        p.rightArm = newR;
+        dbgLastHandQL = prevQL;
+        dbgLastHandQR = prevQR;
+        dbgLastElbowL = prevElbowL;
+        dbgLastElbowR = prevElbowR;
+        dbgLastHandWorldL = p.leftArm.handWorld;
+        dbgLastHandWorldR = p.rightArm.handWorld;
+    }
+
+    // ---- history ring buffer (one sample per frame) ----
+    auto fillProfileSample = [&](ProfileSample& s) {
+            s = ProfileSample{};
+            s.time = profileClock;
+            s.updateMs = p.updateMs; s.rawEvalMs = p.rawEvalMs; s.pelvisMs = p.pelvisMs;
+            s.finalEvalMs = p.finalEvalMs; s.footIKMs = p.footIKMs;
+            s.solveLegIKMs = p.solveLegIKMs; s.revalidateMs = p.revalidateMs;
+            s.activeLayers = p.activeLayers;
+            s.lLocked = p.leftLeg.locked; s.rLocked = p.rightLeg.locked;
+            s.lLockWeight = p.leftLeg.lockWeight; s.rLockWeight = p.rightLeg.lockWeight;
+            s.lReachRatio = p.leftLeg.reachRatio; s.rReachRatio = p.rightLeg.reachRatio;
+            s.lHipToTarget = p.leftLeg.hipToTarget; s.rHipToTarget = p.rightLeg.hipToTarget;
+            s.lKneeDeg = p.leftLeg.kneeDeg; s.rKneeDeg = p.rightLeg.kneeDeg;
+            s.lKneeDeltaDeg = p.leftLeg.kneeDeltaDeg; s.rKneeDeltaDeg = p.rightLeg.kneeDeltaDeg;
+            s.lAxisDeltaDeg = p.leftLeg.axisDeltaDeg; s.rAxisDeltaDeg = p.rightLeg.axisDeltaDeg;
+            s.lAnkleOffsetM = p.leftLeg.ankleOffsetWorldM; s.rAnkleOffsetM = p.rightLeg.ankleOffsetWorldM;
+            s.lPlantedErrorM = p.leftLeg.plantedErrorM; s.rPlantedErrorM = p.rightLeg.plantedErrorM;
+            s.lFootSpeedMps = p.leftLeg.footSpeedMps; s.rFootSpeedMps = p.rightLeg.footSpeedMps;
+            s.lReachClamped = p.leftLeg.reachClamped; s.rReachClamped = p.rightLeg.reachClamped;
+            s.lDampingActive = p.leftLeg.dampingActive; s.rDampingActive = p.rightLeg.dampingActive;
+            s.lDampingFactor = p.leftLeg.dampingFactor; s.rDampingFactor = p.rightLeg.dampingFactor;
+            s.lDampingLagDeg = p.leftLeg.dampingLagDeg; s.rDampingLagDeg = p.rightLeg.dampingLagDeg;
+            s.pelvisDropY = p.pelvisDropY; s.pelvisDropVel = p.pelvisDropVel;
+            s.pelvisDampingRate = p.pelvisDampingRate; s.pelvisDampingAlpha = p.pelvisDampingAlpha;
+            s.hipsAngularVelDeg = p.hipsAngularVelDeg; s.hipsJitterM = p.hipsJitterM;
+            s.spineBendDeg = p.spineBendDeg; s.spineAngularVelDeg = p.spineAngularVelDeg;
+            s.spineJitterDeg = p.spineJitterDeg;
+            s.cervicalBendDeg = p.cervicalBendDeg; s.cervicalAngularVelDeg = p.cervicalAngularVelDeg;
+            s.cervicalJitterDeg = p.cervicalJitterDeg;
+            s.lElbowDeg = p.leftArm.elbowDeg; s.rElbowDeg = p.rightArm.elbowDeg;
+            s.lArmReachRatio = p.leftArm.armReachRatio; s.rArmReachRatio = p.rightArm.armReachRatio;
+            s.lHandSpeedMps = p.leftArm.handSpeedMps; s.rHandSpeedMps = p.rightArm.handSpeedMps;
+            s.lHandJitterDeg = p.leftArm.handJitterDeg; s.rHandJitterDeg = p.rightArm.handJitterDeg;
+            s.nanDetected = p.nanDetected;
+    };
+
+    const bool newFrameSample = (dbgPushedFrame != dbgFrameId);
+    if (newFrameSample) {
+        dbgPushedFrame = dbgFrameId;
+        const int h = p.histHead;
+        p.histKneeL[h] = p.leftLeg.valid ? p.leftLeg.kneeDeg : 0.0f;
+        p.histKneeR[h] = p.rightLeg.valid ? p.rightLeg.kneeDeg : 0.0f;
+        p.histReachL[h] = p.leftLeg.valid ? p.leftLeg.reachRatio : 0.0f;
+        p.histReachR[h] = p.rightLeg.valid ? p.rightLeg.reachRatio : 0.0f;
+        p.histAnkleOffsetL[h] = p.leftLeg.valid ? p.leftLeg.ankleOffsetWorldM : 0.0f;
+        p.histAnkleOffsetR[h] = p.rightLeg.valid ? p.rightLeg.ankleOffsetWorldM : 0.0f;
+        p.histPelvisDrop[h] = p.pelvisDropY;
+        p.histSpineVel[h] = p.spineAngularVelDeg;
+        p.histCervicalVel[h] = p.cervicalAngularVelDeg;
+        p.histElbowL[h] = p.leftArm.valid ? p.leftArm.elbowDeg : 0.0f;
+        p.histElbowR[h] = p.rightArm.valid ? p.rightArm.elbowDeg : 0.0f;
+        p.histHead = (h + 1) % AnimationDebugProfile::kHistorySize;
+        p.histCount = glm::min(p.histCount + 1, (int)AnimationDebugProfile::kHistorySize);
+        profileClock += dt;
+    }
+
+    // ---- Rolling CSV profile recorder sample ----
+    // One slot per frame. Update() captures BEFORE the IK pass, so the sample is
+    // written as a placeholder there; RevalidateIK() (after UpdateFootIK) calls
+    // CaptureDebugProfile again in the SAME frame and REPLACES the slot, so the
+    // recorder always stores the final solved pose with its matching telemetry.
+    if (!profileRing.empty()) {
+        if (newFrameSample) {
+            ProfileSample s;
+            fillProfileSample(s);
+            profileRing[profileRingHead] = s;
+            profileRingHead = (profileRingHead + 1) % (int)profileRing.size();
+            profileRingCount = glm::min(profileRingCount + 1, (int)profileRing.size());
+        } else if (profileRingCount > 0) {
+            const int idx = (profileRingHead - 1 + (int)profileRing.size()) %
+                            (int)profileRing.size();
+            ProfileSample s;
+            fillProfileSample(s);
+            profileRing[idx] = s;
+        }
+    }
+
+    // ---- record THIS capture's pose as the last-seen pose ----
+    // dbgPrev* is NOT touched: it stays the previous frame's final pose for the
+    // rest of this frame. The next frame copies this snapshot into dbgPrev*.
+    dbgLastAnkleL = nextAnkleL;
+    dbgLastAnkleR = nextAnkleR;
+    dbgLastKneeL = p.leftLeg.valid ? p.leftLeg.kneeDeg : dbgLastKneeL;
+    dbgLastKneeR = p.rightLeg.valid ? p.rightLeg.kneeDeg : dbgLastKneeR;
+    dbgLastAxisL = prevAxisL;
+    dbgLastAxisR = prevAxisR;
+    if (dbgIdxHips >= 0 && (size_t)dbgIdxHips < nBones) {
+        dbgLastHips = p.hipsWorld;
+        dbgLastHipsQ = boneRotQ(dbgIdxHips);
+    }
+    if (dbgIdxSpine >= 0 && (size_t)dbgIdxSpine < nBones) dbgLastSpineQ = boneRotQ(dbgIdxSpine);
+    if (dbgIdxNeck >= 0 && (size_t)dbgIdxNeck < nBones) dbgLastNeckQ = boneRotQ(dbgIdxNeck);
+    dbgLastPelvisDrop = currentPelvisDropY;
+    dbgLastPoseValid = true;
+    dbgLastQuatValid = true;
+}
+
+Animator::AnimationBenchmarkResult Animator::RunBenchmark(int iterations)
+{
+    AnimationBenchmarkResult res;
+    if (!skeleton || skeleton->bones.empty()) return res;
+    iterations = glm::clamp(iterations, 1, 20000);
+    res.iterations = iterations;
+    res.boneCount = static_cast<int>(skeleton->bones.size());
+
+    // Determine leg bones even if foot IK is not configured yet.
+    ResolveDebugBoneIndices();
+    int lUp = footIKSettings.leftUpLegBone, lLeg = footIKSettings.leftLegBone, lFoot = footIKSettings.leftFootBone;
+    int rUp = footIKSettings.rightUpLegBone, rLeg = footIKSettings.rightLegBone, rFoot = footIKSettings.rightFootBone;
+    if (lUp < 0) lUp = AnimDbgFindBone(skeleton, { "leftupleg", "leftupperleg", "leftthigh" });
+    if (rUp < 0) rUp = AnimDbgFindBone(skeleton, { "rightupleg", "rightupperleg", "rightthigh" });
+    if (lLeg < 0) lLeg = AnimDbgFindBone(skeleton, { "leftleg", "leftshin", "leftcalf" });
+    if (rLeg < 0) rLeg = AnimDbgFindBone(skeleton, { "rightleg", "rightshin", "rightcalf" });
+    if (lFoot < 0) lFoot = AnimDbgFindBone(skeleton, { "leftfoot", "footl" });
+    if (rFoot < 0) rFoot = AnimDbgFindBone(skeleton, { "rightfoot", "footr" });
+
+    // Save live state so benchmarking never changes the rendered pose.
+    const std::vector<glm::mat4> savedIkRot = ikRotations;
+    const std::vector<glm::vec3> savedIkOff = ikOffsets;
+    const std::vector<glm::quat> savedTilt = ikFootTilt;
+    const std::vector<glm::mat4> savedFinal = finalBoneMatrices;
+    const std::vector<glm::mat4> savedGlobal = globalBoneMatrices;
+    const std::vector<glm::mat4> savedRaw = rawGlobalBoneMatrices;
+    const std::vector<glm::vec3> savedCurr = currBoneWorldPos;
+    const std::vector<glm::vec3> savedPrev = prevBoneWorldPos;
+    const float savedDrop = currentPelvisDropY;
+    const bool savedUseCaching = useCaching;
+    const auto savedTimes = cachedAnimationTimes;
+    const auto savedCached = cachedBoneTransforms;
+    const float savedCachedDrop = cachedPelvisDropY;
+    const glm::quat sTL = dampedThighQuatL, sSL = dampedShinQuatL;
+    const glm::quat sTR = dampedThighQuatR, sSR = dampedShinQuatR;
+    const bool suppressSaved = dbgSuppressCapture;
+    const double sRawA = dbgRawEvalAccumMs, sFinA = dbgFinalEvalAccumMs, sPelA = dbgPelvisAccumMs;
+    const double sRevA = dbgRevalAccumMs, sFootA = dbgFootIKAccumMs, sSolA = dbgSolveLegAccumMs;
+    const double sUpdA = dbgUpdateAccumMs;
+    const int sEvalC = dbgEvalCalls, sCacheH = dbgEvalCacheHits, sSolC = dbgSolveLegCalls, sRevC = dbgRevalCalls;
+    const AnimationDebugProfile savedProfile = debugProfile;
+
+    dbgSuppressCapture = true;
+    useCaching = false;
+
+    auto nowMs = []() { return AnimDbgNowMs(); };
+
+    // 1. Full skeleton pose evaluation (uncached layers).
+    {
+        double total = 0.0, mn = 1e30, mx = 0.0;
+        for (int i = 0; i < iterations; ++i) {
+            cacheValid = false;
+            double t0 = nowMs();
+            evaluateBoneMatrices();
+            double ms = nowMs() - t0;
+            total += ms; mn = std::min(mn, ms); mx = std::max(mx, ms);
+        }
+        res.evalAvgMs = (float)(total / iterations);
+        res.evalMinMs = (float)mn;
+        res.evalMaxMs = (float)mx;
+    }
+
+    // Make sure we have valid raw joints for the IK solve benchmark.
+    if (rawGlobalBoneMatrices.size() != globalBoneMatrices.size()) {
+        rawGlobalBoneMatrices = globalBoneMatrices;
+    }
+    cacheValid = false;
+    evaluateBoneMatrices();
+    if (rawGlobalBoneMatrices.size() != globalBoneMatrices.size())
+        rawGlobalBoneMatrices = globalBoneMatrices;
+
+    // 2. Two-bone leg IK (both legs per iteration).
+    {
+        auto makeTarget = [&](int hip, int knee, int foot, int legIdx, bool isLeft) -> glm::vec3 {
+            if (hip < 0 || knee < 0 || foot < 0) return glm::vec3(0.0f);
+            const FootIKState& st = isLeft ? leftFootIK : rightFootIK;
+            if (st.isLocked || st.lockWeight > 0.001f) return st.targetPosition;
+            const glm::mat4* src = (rawGlobalBoneMatrices.size() == globalBoneMatrices.size())
+                                       ? rawGlobalBoneMatrices.data() : globalBoneMatrices.data();
+            glm::vec3 H = glm::vec3(latestModelMatrix * src[hip] * glm::vec4(0, 0, 0, 1.0f));
+            glm::vec3 A = glm::vec3(latestModelMatrix * src[foot] * glm::vec4(0, 0, 0, 1.0f));
+            // A reachable point 5 cm below the animated ankle.
+            return A + glm::vec3(0.0f, -0.05f, 0.0f) + (A - H) * 0.05f;
+        };
+        const glm::vec3 tgtL = makeTarget(lUp, lLeg, lFoot, lLeg, true);
+        const glm::vec3 tgtR = makeTarget(rUp, rLeg, rFoot, rLeg, false);
+        glm::mat4 tR, sR; glm::vec3 off, aE, kE;
+        double total = 0.0, mn = 1e30, mx = 0.0;
+        for (int i = 0; i < iterations; ++i) {
+            double t0 = nowMs();
+            if (lUp >= 0 && lLeg >= 0 && lFoot >= 0)
+                SolveLegIK(lUp, lLeg, lFoot, latestModelMatrix, tgtL, tR, sR, off, aE, kE);
+            if (rUp >= 0 && rLeg >= 0 && rFoot >= 0)
+                SolveLegIK(rUp, rLeg, rFoot, latestModelMatrix, tgtR, tR, sR, off, aE, kE);
+            double ms = nowMs() - t0;
+            total += ms; mn = std::min(mn, ms); mx = std::max(mx, ms);
+        }
+        res.solveIKAvgMs = (float)(total / iterations);
+        res.solveIKMinMs = (float)mn;
+        res.solveIKMaxMs = (float)mx;
+        dampedThighQuatL = sTL; dampedShinQuatL = sSL;
+        dampedThighQuatR = sTR; dampedShinQuatR = sSR;
+    }
+
+    // 3. IK revalidation pass (full skeleton compose with fresh IK).
+    ikRotations = savedIkRot;
+    ikOffsets = savedIkOff;
+    ikFootTilt = savedTilt;
+    {
+        double total = 0.0, mn = 1e30, mx = 0.0;
+        for (int i = 0; i < iterations; ++i) {
+            cacheValid = false;
+            double t0 = nowMs();
+            RevalidateIK();
+            double ms = nowMs() - t0;
+            total += ms; mn = std::min(mn, ms); mx = std::max(mx, ms);
+        }
+        res.revalidateAvgMs = (float)(total / iterations);
+        res.revalidateMinMs = (float)mn;
+        res.revalidateMaxMs = (float)mx;
+    }
+
+    // Derived full frame cost (eval + solve both legs + revalidate).
+    res.frameAvgMs = res.evalAvgMs + res.solveIKAvgMs + res.revalidateAvgMs;
+    res.frameMinMs = res.evalMinMs + res.solveIKMinMs + res.revalidateMinMs;
+    res.frameMaxMs = res.evalMaxMs + res.solveIKMaxMs + res.revalidateMaxMs;
+    res.updateAvgMs = (float)dbgUpdateAccumMs;
+    res.valid = true;
+
+    // Restore live state & recompose the real pose.
+    dbgSuppressCapture = suppressSaved;
+    ikRotations = savedIkRot;
+    ikOffsets = savedIkOff;
+    ikFootTilt = savedTilt;
+    currentPelvisDropY = savedDrop;
+    cacheValid = false;
+    useCaching = savedUseCaching;
+    cachedAnimationTimes = savedTimes;
+    cachedBoneTransforms = savedCached;
+    cachedPelvisDropY = savedCachedDrop;
+    dampedThighQuatL = sTL; dampedShinQuatL = sSL;
+    dampedThighQuatR = sTR; dampedShinQuatR = sSR;
+    rawGlobalBoneMatrices = savedRaw;
+    currBoneWorldPos = savedCurr;
+    prevBoneWorldPos = savedPrev;
+    finalBoneMatrices = savedFinal;
+    globalBoneMatrices = savedGlobal;
+    dbgRawEvalAccumMs = sRawA; dbgFinalEvalAccumMs = sFinA; dbgPelvisAccumMs = sPelA;
+    dbgRevalAccumMs = sRevA; dbgFootIKAccumMs = sFootA; dbgSolveLegAccumMs = sSolA;
+    dbgUpdateAccumMs = sUpdA;
+    dbgEvalCalls = sEvalC; dbgEvalCacheHits = sCacheH; dbgSolveLegCalls = sSolC; dbgRevalCalls = sRevC;
+    debugProfile = savedProfile;
+    if (!activeAnimations.empty()) {
+        cacheValid = false;
+        RevalidateIK();  // restore the on-screen pose + fresh telemetry
+    }
+    return res;
+}
+
+// ============================================================================
+// CSV PROFILE RECORDER
+// ============================================================================
+int Animator::GetProfileSampleCount() const
+{
+    return profileRingCount;
+}
+
+float Animator::GetProfileBufferedSeconds() const
+{
+    const int n = (int)profileRing.size();
+    if (profileRingCount <= 1 || n <= 0) return 0.0f;
+    int oldest = (profileRingHead - profileRingCount + n) % n;
+    int newest = (profileRingHead - 1 + n) % n;
+    return glm::max(0.0f, profileRing[newest].time - profileRing[oldest].time);
+}
+
+int Animator::SaveProfileCSV(const std::string& path, float lastSeconds) const
+{
+    const int n = (int)profileRing.size();
+    if (profileRingCount <= 0 || n <= 0) return 0;
+
+    std::ofstream out(path, std::ios::out | std::ios::trunc);
+    if (!out.is_open()) return -1;
+
+    out << "time_s,update_ms,raw_eval_ms,pelvis_ms,final_eval_ms,footIK_ms,"
+           "solveLegIK_ms,revalidate_ms,active_layers,"
+           "left_locked,left_lock_weight,left_reach_ratio,left_hip_to_target_m,"
+           "left_knee_deg,left_knee_delta_deg,left_axis_delta_deg,"
+           "left_ankle_offset_m,left_planted_error_m,left_foot_speed_mps,"
+           "left_reach_clamped,left_damping_active,left_damping_factor,left_damping_lag_deg,"
+           "right_locked,right_lock_weight,right_reach_ratio,right_hip_to_target_m,"
+           "right_knee_deg,right_knee_delta_deg,right_axis_delta_deg,"
+           "right_ankle_offset_m,right_planted_error_m,right_foot_speed_mps,"
+           "right_reach_clamped,right_damping_active,right_damping_factor,right_damping_lag_deg,"
+           "pelvis_drop_m,pelvis_drop_vel_mps,pelvis_damping_rate,pelvis_damping_alpha,"
+           "hips_angular_vel_dps,hips_jitter_m,spine_bend_deg,spine_angular_vel_dps,"
+           "spine_jitter_deg,cervical_bend_deg,cervical_angular_vel_dps,cervical_jitter_deg,"
+           "left_elbow_deg,left_arm_reach_ratio,left_hand_speed_mps,left_hand_jitter_deg,"
+           "right_elbow_deg,right_arm_reach_ratio,right_hand_speed_mps,right_hand_jitter_deg,"
+           "nan_detected\n";
+
+    const int newest = (profileRingHead - 1 + n) % n;
+    const float newestTime = profileRing[newest].time;
+    const float minTime = (lastSeconds > 0.0f) ? (newestTime - lastSeconds) : -1e30f;
+    const int oldest = (profileRingHead - profileRingCount + n) % n;
+
+    out << std::fixed << std::setprecision(4);
+    int rows = 0;
+    for (int k = 0; k < profileRingCount; ++k) {
+        const ProfileSample& s = profileRing[(oldest + k) % n];
+        if (s.time < minTime) continue;
+        out << s.time << ',' << s.updateMs << ',' << s.rawEvalMs << ','
+            << s.pelvisMs << ',' << s.finalEvalMs << ',' << s.footIKMs << ','
+            << s.solveLegIKMs << ',' << s.revalidateMs << ','
+            << s.activeLayers << ','
+            << (s.lLocked ? 1 : 0) << ',' << s.lLockWeight << ',' << s.lReachRatio << ','
+            << s.lHipToTarget << ',' << s.lKneeDeg << ',' << s.lKneeDeltaDeg << ','
+            << s.lAxisDeltaDeg << ',' << s.lAnkleOffsetM << ',' << s.lPlantedErrorM << ','
+            << s.lFootSpeedMps << ',' << (s.lReachClamped ? 1 : 0) << ','
+            << (s.lDampingActive ? 1 : 0) << ',' << s.lDampingFactor << ','
+            << s.lDampingLagDeg << ','
+            << (s.rLocked ? 1 : 0) << ',' << s.rLockWeight << ',' << s.rReachRatio << ','
+            << s.rHipToTarget << ',' << s.rKneeDeg << ',' << s.rKneeDeltaDeg << ','
+            << s.rAxisDeltaDeg << ',' << s.rAnkleOffsetM << ',' << s.rPlantedErrorM << ','
+            << s.rFootSpeedMps << ',' << (s.rReachClamped ? 1 : 0) << ','
+            << (s.rDampingActive ? 1 : 0) << ',' << s.rDampingFactor << ','
+            << s.rDampingLagDeg << ','
+            << s.pelvisDropY << ',' << s.pelvisDropVel << ','
+            << s.pelvisDampingRate << ',' << s.pelvisDampingAlpha << ','
+            << s.hipsAngularVelDeg << ',' << s.hipsJitterM << ','
+            << s.spineBendDeg << ',' << s.spineAngularVelDeg << ',' << s.spineJitterDeg << ','
+            << s.cervicalBendDeg << ',' << s.cervicalAngularVelDeg << ',' << s.cervicalJitterDeg << ','
+            << s.lElbowDeg << ',' << s.lArmReachRatio << ',' << s.lHandSpeedMps << ','
+            << s.lHandJitterDeg << ',' << s.rElbowDeg << ',' << s.rArmReachRatio << ','
+            << s.rHandSpeedMps << ',' << s.rHandJitterDeg << ','
+            << (s.nanDetected ? 1 : 0) << '\n';
+        ++rows;
+    }
+    return rows;
+}
+
+std::vector<AnimationProfileSample> Animator::GetProfileSamples(float lastSeconds) const
+{
+    std::vector<AnimationProfileSample> out;
+    const int n = (int)profileRing.size();
+    if (profileRingCount <= 0 || n <= 0) return out;
+    const int newest = (profileRingHead - 1 + n) % n;
+    const float newestTime = profileRing[newest].time;
+    const float minTime = (lastSeconds > 0.0f) ? (newestTime - lastSeconds) : -1e30f;
+    const int oldest = (profileRingHead - profileRingCount + n) % n;
+    out.reserve(profileRingCount);
+    for (int k = 0; k < profileRingCount; ++k) {
+        const ProfileSample& s = profileRing[(oldest + k) % n];
+        if (s.time < minTime) continue;
+        AnimationProfileSample a;
+        a.time = s.time;
+        a.updateMs = s.updateMs; a.rawEvalMs = s.rawEvalMs; a.pelvisMs = s.pelvisMs;
+        a.finalEvalMs = s.finalEvalMs; a.footIKMs = s.footIKMs;
+        a.solveLegIKMs = s.solveLegIKMs; a.revalidateMs = s.revalidateMs;
+        a.activeLayers = s.activeLayers;
+        a.lLocked = s.lLocked; a.rLocked = s.rLocked;
+        a.lLockWeight = s.lLockWeight; a.rLockWeight = s.rLockWeight;
+        a.lReachRatio = s.lReachRatio; a.rReachRatio = s.rReachRatio;
+        a.lHipToTargetM = s.lHipToTarget; a.rHipToTargetM = s.rHipToTarget;
+        a.lKneeDeg = s.lKneeDeg; a.rKneeDeg = s.rKneeDeg;
+        a.lKneeDeltaDeg = s.lKneeDeltaDeg; a.rKneeDeltaDeg = s.rKneeDeltaDeg;
+        a.lAxisDeltaDeg = s.lAxisDeltaDeg; a.rAxisDeltaDeg = s.rAxisDeltaDeg;
+        a.lAnkleOffsetM = s.lAnkleOffsetM; a.rAnkleOffsetM = s.rAnkleOffsetM;
+        a.lPlantedErrorM = s.lPlantedErrorM; a.rPlantedErrorM = s.rPlantedErrorM;
+        a.lFootSpeedMps = s.lFootSpeedMps; a.rFootSpeedMps = s.rFootSpeedMps;
+        a.lReachClamped = s.lReachClamped; a.rReachClamped = s.rReachClamped;
+        a.lDampingActive = s.lDampingActive; a.rDampingActive = s.rDampingActive;
+        a.lDampingFactor = s.lDampingFactor; a.rDampingFactor = s.rDampingFactor;
+        a.lDampingLagDeg = s.lDampingLagDeg; a.rDampingLagDeg = s.rDampingLagDeg;
+        a.pelvisDropM = s.pelvisDropY; a.pelvisDropVelMps = s.pelvisDropVel;
+        a.pelvisDampingRate = s.pelvisDampingRate;
+        a.pelvisDampingAlpha = s.pelvisDampingAlpha;
+        a.hipsAngularVelDps = s.hipsAngularVelDeg; a.hipsJitterM = s.hipsJitterM;
+        a.spineBendDeg = s.spineBendDeg; a.spineAngularVelDps = s.spineAngularVelDeg;
+        a.spineJitterDeg = s.spineJitterDeg;
+        a.cervicalBendDeg = s.cervicalBendDeg;
+        a.cervicalAngularVelDps = s.cervicalAngularVelDeg;
+        a.cervicalJitterDeg = s.cervicalJitterDeg;
+        a.lElbowDeg = s.lElbowDeg; a.rElbowDeg = s.rElbowDeg;
+        a.lArmReachRatio = s.lArmReachRatio; a.rArmReachRatio = s.rArmReachRatio;
+        a.lHandSpeedMps = s.lHandSpeedMps; a.rHandSpeedMps = s.rHandSpeedMps;
+        a.lHandJitterDeg = s.lHandJitterDeg; a.rHandJitterDeg = s.rHandJitterDeg;
+        a.nanDetected = s.nanDetected;
+        out.push_back(a);
+    }
+    return out;
+}
+
+std::vector<AnimationProfileSample> GetAnimatorProfileSamples(const Animator& animator,
+                                                              float lastSeconds)
+{
+    return animator.GetProfileSamples(lastSeconds);
 }

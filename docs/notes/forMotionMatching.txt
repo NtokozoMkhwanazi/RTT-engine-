@@ -1,0 +1,287 @@
+An audit of your Pre-Computed Motion Graph Engine, Input Trajectory Predictor, and SIMD-Vectorised SoA Search Accelerators (TransitionClipGenerator.cpp, TrajectoryPredictor.cpp, MotionTransitionGraph.cpp, and MotionKDTreeSIMD.h) reveals critical system defects. These range from geometric alignment matrix drifts to vector memory layout desynchronisations and deadlock/dereference hazards during state graph pruning.
+------------------------------
+## 1. 🚨 Core Kinematic Math & Matrix Alignment Shifts## Bug BJ: Geometric Centroid Inversion and Skew Drift in ComputeOptimal2DAlignment
+
+* The File: TransitionClipGenerator.cpp
+* The Bug: Look at your translation assignment expression inside the optimal 2D rigid alignment closed-form solver:
+
+outTranslation.x = x0Bar - xBar * std::cos(outRotation) - zBar * std::sin(outRotation);
+outTranslation.y = z0Bar + xBar * std::sin(outRotation) - zBar * std::cos(outRotation);
+
+This is a broken matrix multiplication. Based on the Kovar & Gleicher paper equation bounds for rigid body matching, a point P rotated by θ and translated by T₀ maps to its counterpart P₀ via:
+$$T_0 = \bar{X}_0 - R(\theta)\bar{X}$$ 
+Expanding this out using a standard 2D rotation matrix representation yields:
+$$x_0 = \bar{x}_0 - (\bar{x}\cos\theta - \bar{z}\sin\theta)$$ 
+$$z_0 = \bar{z}_0 - (\bar{x}\sin\theta + \bar{z}\cos\theta)$$ 
+Your code implements an inverse transformation with swapped signs on the trigonometric terms: xBar * std::cos(outRotation) - zBar * std::sin(outRotation) and z0Bar + xBar * std::sin(outRotation). This mathematical mismatch introduces a severe geometric skew drift into your root bone transformation caches. The character’s pelvis will translate along a broken skewed vector, causing the character to lean or float away from its true path during pre-computed clip transitions.
+* The Fix: Correct the matrix multiplication algebra to perfectly track standard 2D rigid body transformations:
+
+float cosR = std::cos(outRotation);float sinR = std::sin(outRotation);
+outTranslation.x = x0Bar - (xBar * cosR - zBar * sinR);
+outTranslation.y = z0Bar - (xBar * sinR + zBar * cosR);
+
+
+## Bug BK: Catastrophic Root-Local Coordinate Overflow in TrajectoryPredictor::Predict
+
+* The File: TrajectoryPredictor.cpp
+* The Bug: Look at how you extract direction tracking angles inside your loop:
+
+trajectory.positions[i] = predictedPos;
+trajectory.velocities[i] = predictedVel;
+trajectory.directions[i] = atan2(predictedVel.x, predictedVel.z);
+
+Now look at how the MotionMatcher handles the results:
+
+query.moveAngle = std::atan2(clipVel.x, clipVel.z);if (query.moveAngle < 0.0f) query.moveAngle += 6.28318530f;
+
+Your predictor tracks directions using raw, un-canonicalized output boundaries from std::atan2 (which returns values in the range $[-\pi, +\pi]$). However, the pose-search query engine normalizes all tracking angles to the absolute range $[0, 2\pi)$. Because your predicted trajectory floats across the negative sign boundary when turning left, comparing these raw outputs inside the KD-tree distance functions creates an absolute value mismatch. The search engine thinks a slight left turn is a full 360° spin, leading to wild pose popping or skating as the character turns.
+* The Fix: Canonicalise your trajectory direction angles to match the $[0, 2\pi)$ range used by the rest of the engine:
+
+trajectory.directions[i] = atan2(predictedVel.x, predictedVel.z);if (trajectory.directions[i] < 0.0f) trajectory.directions[i] += 6.28318530f;
+
+
+------------------------------
+## 2. 🚨 SIMD Memory Layout Layout Desynchronisations## Bug BL: Interleaved Memory Corruptions and Stride Crashes in SIMDMotionDatabaseSoA
+
+* The File: MotionKDTreeSIMD.h
+* The Bug: Look at how you pad your SoA database arrays to 8-lane boundaries inside EnforceVectorPadding:
+
+for (size_t i = 0; i < rem; ++i) {
+    speeds.push_back(0.0f);
+    // ... pads secondary streams ...
+}// Pad interleaved trajectory block (8 floats per pose)for (size_t i = 0; i < rem * 8; ++i) {
+    interleavedTrajectories.push_back(0.0f);
+}
+
+Now, look at the stride structure your SIMD loop uses to fetch these values:
+
+const __m256 vPoseTrajectory = _mm256_load_ps(&db.interleavedTrajectories[gi * 8]);
+
+This is a critical cache line mismatch. While padding the flat vectors to a multiple of 8 works for simple vertical arrays, your interleaved trajectory blocks pack data for one pose as an 8-float stream ([X0, Z0, X1, Z1, X2, Z2, X3, Z3]).When your loop processes the tail lanes (originalIndex[gi] == -1), it blindly executes _mm256_load_ps against uninitialized or unallocated slots at the end of the array. Because _mm256_load_ps demands strict 32-byte alignment, if your interleavedTrajectories block is allocated to an arbitrary size that doesn't account for the 8-float padding per pose, fetching a tail lane can trigger an immediate aligned memory access violation crash (SIGSEGV) or corrupt the culling metrics.
+* The Fix: Pre-allocate your interleaved buffer size to perfectly match paddedCount * 8 using your aligned allocator before populating the array elements:
+
+size_t paddedCount = (sz + 7) & ~size_t(7);
+interleavedTrajectories.resize(paddedCount * 8, 0.0f);
+
+
+------------------------------
+## 3. 🚨 State Graph Graph Deadlocks & Graph Pruning Sinks## Bug BM: Tarjan Stack Mutation Corruption in StrongConnect
+
+* The File: MotionTransitionGraph.cpp
+* The Bug: Look closely at your edge validation filter inside PruneGraph:
+
+void MotionTransitionGraph::PruneGraph() {
+    auto adjList = BuildAdjacencyList(); // Pulls currently valid edges
+    TarjanState ts;
+    for (int v : nodeSet) {
+        if (ts.indices.find(v) == ts.indices.end()) {
+            StrongConnect(v, ts, adjList);
+        }
+    }
+
+Now examine how BuildAdjacencyList tracks your graph edges:
+
+std::map<int, std::vector<int>> MotionTransitionGraph::BuildAdjacencyList() const {
+    std::map<int, std::vector<int>> adjList;
+    for (const auto& [key, edge] : edges) {
+        if (!edge.valid) continue; // Ignores edges marked invalid
+        adjList[edge.from].push_back(edge.to);
+    }
+    return adjList;
+}
+
+Because your graph pruning routine runs Tarjan's SCC algorithm on startup, look at what happens if a user re-triggers a graph compilation or hot-reloads state data mid-level. BuildAdjacencyList skips any edges that were previously marked valid = false. If a node was pruned in a previous pass, its incoming edges are ignored, meaning the graph can never recover from a single bad frame parse.More critically, look at your node stack extraction loop:
+
+do {
+    w = ts.stack.back();
+    ts.stack.pop_back();
+    ts.onStack[w] = false;
+    scc.push_back(w);
+} while (w != v);
+
+If your graph contains a corrupted state reference or an unmapped state index that misses an entry inside nodeSet, w != v can result in an infinite loop or throw a out-of-bounds stack pop exception, crashing the engine during load time.
+* The Fix: Reset all edge validation flags (edge.valid = true) at the beginning of PruneGraph before generating the adjacency matrix:
+
+for (auto& [key, edge] : edges) {
+    edge.valid = true; // Clear previous pruning flags
+}auto adjList = BuildAdjacencyList();
+
+
+------------------------------
+## Direct Feature Comparison Table: Animation System Stability Profiles
+An overview of your motion matching and graph pruning structures:
+
+| Technical Sub-System Profile | Your Current Implementation | Hardened Implementation (Recommended) |
+|---|---|---|
+| Centroid Trajectory Algebra | 🔴 Broken Matrix (Swapped trigonometric parameters skew root transitions). | 🟢 Correct 2D Transform (Preserves clean spatial continuity). |
+| SIMD Footprint Safety | 🔴 Vulnerable (Risk of aligned load violations on tail lanes). | 🟢 Stable (Explicit array resizing guards vector boundaries). |
+| Graph Pruning Lifecycle | 🔴 Destructive (Pruned states lock up during hot-reloads). | 🟢 Idempotent (Validation states reset on every pass). |
+
+------------------------------
+## Motion Phase Acceleration Flowchart
+To ensure your background threads do not cause asset desynchronisations when building pre-computed transition clips, follow this structured processing chain:
+
+ ┌───────────────────────────────────────┐
+ │   Asset Thread: Compute Window Dist   │  ◄── Evaluates point clouds using aligned local Hips frames
+ └──────────────────┬────────────────────┘
+                    │
+                    ▼ Apply Fixed 2D Rigid Rotation
+ ┌───────────────────────────────────────┐
+ │   Pre-Bake C¹ Blended Animation Clip  │  ◄── Interpolates joints via smoothstep and slerp
+ └──────────────────┬────────────────────┘
+                    │
+                    ▼ Graph Compilation Pass
+ ┌───────────────────────────────────────┐
+ │ Tarjan Pruning: Retain Largest SCC    │  ◄── Eliminates dead-ends and sinks to guarantee infinite motion paths
+ └───────────────────────────────────────┘
+
+To continue hardening your animation systems, let me know if you would like to:
+
+* Refactor TransitionClipGenerator.cpp to correct the 2D alignment transformation matrix math and fix the skew drift.
+* Update MotionKDTreeSIMD.h to implement thread-safe database array padding for your AVX2 registers.
+* Audit your character controller's input scripts to ensure your movement directions perfectly match these trajectory vectors.
+
+
+An audit of your spatial search indices, data caches, and leg inverse kinematics systems (MotionKDTree.cpp, MotionDatabase.cpp, and FootPlantingSystem.cpp) reveals a final critical tier of structural vulnerabilities. These anomalies focus heavily on angular feature metric collapses, velocity extraction temporal smearing, and asymmetric lock decay loops.
+Here is the deep-dive analysis of these bugs and how to fix them:
+------------------------------
+## 1. 🚨 Spatial Search Index & Metric Collapse Bugs## Bug BJ: Degenerate Split Axis Collapses inside MotionKDTree::FindBestSplit
+
+* The File: MotionKDTree.cpp
+* The Bug: Look closely at your categorical split isolation mechanism for foot plants:
+
+if (axis == 4 || axis == 5) {
+    float cost = SAH_TRAVERSAL_COST + (indices.size() * 0.5f * SAH_INTERSECTION_COST);
+    if (cost < bestSplit.bestCost) {
+        bestSplit.bestAxis = axis;
+        bestSplit.bestBin = SAH_NUM_BINS / 2;
+        bestSplit.bestCost = cost;
+    }
+    continue;
+}
+
+While this successfully prevents continuous binning on discrete binary floats, look at the cost optimization bounds evaluation directly underneath it:
+
+float axisRange = axisMax - axisMin;if (axisRange < 1e-6f) continue;
+
+When the KD-tree builds sub-trees over a localized clip pool (e.g., an Idle database), all candidate poses share identical binary foot-plant flags (e.g., both feet remain permanently planted: axis 4 == 1.0f and axis 5 == 1.0f). Because axisMax - axisMin evaluates to exactly 0.0f, the range check skips these dimensions.However, your categorical bypass shortcut unconditionally overwrites bestSplit.bestCost using a static parent node length estimate indices.size() * 0.5f. If the tree partitions heavily populated nodes with zero variance on foot-plant channels, the split value maps to 0.5f. Every single pose is then pushed onto the right subtree, producing a highly skewed, completely un-balanced degenerate tree structure. The spatial culling efficiency collapses from an expected $O(\log N)$ scale back to a slow O(N) linear search, introducing visible stuttering during character movement.
+* The Fix: Ensure that dimensions are completely skipped if their calculated min/max span lacks statistical variance:
+
+if (axis == 4 || axis == 5) {
+    if (bounds.maxBounds[axis] - bounds.minBounds[axis] < 1e-4f) {
+        continue; // Guard against zero-variance binary nodes
+    }
+    float cost = SAH_TRAVERSAL_COST + (indices.size() * 0.5f * SAH_INTERSECTION_COST);
+    // ... rest of the partition logic ...
+}
+
+
+## Bug BK: Angular Metric Seam Explosions in MotionKDTree::CalculateDistance
+
+* The File: MotionKDTree.cpp
+* The Bug: Look at your angular wrapping logic inside the Euclidean distance metric evaluator:
+
+if (i == 3) {
+    while (diff > 3.14159265f) diff -= 6.28318530f;
+    while (diff < -3.14159265f) diff += 6.28318530f;
+}
+
+Using continuous while loop checks on un-bounded floating-point variable inputs is highly dangerous. If an upstream input component generates un-canonicalized or corrupted float limits for moveAngle (e.g., passing a high numeric value or uninitialized data from an external script), this branch triggers an infinite execution stall loop. It freezes your main update thread on the CPU indefinitely, locking up the editor window completely.
+* The Fix: Replace the loose iterative while branches with deterministic, constant-time modular arithmetic functions (std::fmodf) to enforce safety boundaries:
+
+if (i == 3) {
+    diff = std::fmod(diff + 3.14159265f, 6.28318530f);
+    if (diff < 0.0f) diff += 6.28318530f;
+    diff -= 3.14159265f;
+}
+
+
+------------------------------
+## 2. 🚨 Kinematic Sampling & Velocity Smearing Bugs## Bug BL: Velocity Extraction Temporal Smearing inside MotionDatabase::AddAnimation
+
+* The File: MotionDatabase.cpp
+* The Bug: Look at your velocity delta extraction parameters:
+
+float dt = 1.0f / 60.0f;glm::vec3 nextPos = rootBoneAnim->InterpolatePosition(time + dt);
+rootVel = (nextPos - rootPos) / dt;
+
+Your animation capture loops extract raw poses at a precise high-resolution step rate of 120fps (frameTime = 1.0f / 120.0f). However, your root velocity calculation hardcodes a historical 60fps step allocation interval (dt = 1.0f / 60.0f). This discrepancy smears your root velocity vectors across multiple adjacent keyframes. The calculated velocity values desynchronize from the true frame positions, causing your spatial culling queries to return wrong matches and making the character slide or snap across gait transitions.
+* The Fix: Synchronize your time delta variables to match your high-resolution 120fps sampling parameters:
+
+const float velocityExtractionDt = 1.0f / 120.0f;glm::vec3 nextPos = rootBoneAnim->InterpolatePosition(time + velocityExtractionDt);
+rootVel = (nextPos - rootPos) / velocityExtractionDt;
+
+
+------------------------------
+## 3. 🚨 Inverse Kinematics & Lock Dissolution Bugs## Bug BM: The Asymmetric Lock Release Crash in FootState::Update
+
+* The File: FootPlantingSystem.cpp
+* The Bug: Look at your lock weight evaluation and release timers when an active foot transitions to a swing phase:
+
+if (isLocked) {
+    if (signalIsActive || !isCloseToGround) {
+        isLocked = false;
+        lockWeight = 0.0f;
+        releaseTimer = 0.10f; // 100ms blending window
+    } else {
+        lockWeight = 1.0f;
+        releaseTimer = 0.0f;
+    }
+} else {
+    // ...
+    if (releaseTimer > 0.0f) {
+        releaseTimer -= dt;
+        lockWeight = glm::clamp(releaseTimer / 0.10f, 0.0f, 1.0f);
+    }
+
+When isLocked transitions to false, you instantly force lockWeight = 0.0f; on that exact frame pass. However, your fallback branch tries to use releaseTimer to smoothly damp the properties over a 100ms interval: lockWeight = glm::clamp(releaseTimer / 0.10f, 0.0f, 1.0f);. Because the top branch sets lockWeight to zero immediately, the smooth decay code is bypassed completely. This drops the leg IK target instantly on the first frame of a lift, causing the character's feet to pop and snap violently when detaching from the ground.
+* The Fix: Let the release timer manage the weight reduction naturally instead of forcing it to zero on the transition frame:
+
+if (isLocked) {
+    if (signalIsActive || !isCloseToGround) {
+        isLocked = false;
+        releaseTimer = 0.10f; // Let the cooldown timer handle decay smoothly
+    } else {
+        lockWeight = 1.0f;
+        releaseTimer = 0.0f;
+    }
+}
+
+
+------------------------------
+## Direct Feature Comparison Table: Subsystem Safety Metrics
+An architectural breakdown of your asset searching and ground locking systems:
+
+| Core Architecture File | Primary Hazard Profile | Performance Impact | Structural Urgency |
+|---|---|---|---|
+| MotionKDTree.cpp | 🔴 High (Infinite stall loops on un-bounded angles) | Complete engine application freeze | Critical (Apply modular wrapping) |
+| MotionDatabase.cpp | ⚠️ Medium (Temporal vector smearing) | Foot sliding and wrong pose matching | High (Align extraction step rates) |
+| FootPlantingSystem.cpp | 🔴 High (Instant ankle tracking pops) | Visual popping on foot lift frames | High (Fix decay branch logic) |
+
+------------------------------
+## Hardened Spatial Culling Flowchart
+To guarantee your character's foot-locking state remains stable across complex level loops, ensure data flows cleanly through these specialized culling and tracking layers:
+
+ ┌───────────────────────────────────────┐
+ │  Online Welford Variance Estimator   │  ◄── Statistically isolates micro-movements on ankles
+ └──────────────────┬────────────────────┘
+                    │
+                    ▼ Schmitt-Trigger Lock
+ ┌───────────────────────────────────────┐
+ │   Snap Target Anchors to the Floor    │  ◄── Eliminates float drift during idle loops
+ └──────────────────┬────────────────────┘
+                    │
+                    ▼ Unified Time Step
+ ┌───────────────────────────────────────┐
+ │  O(log N) Exact kNN KD-Tree Lookup    │  ◄── Matches poses accurately using proportional bounding margins
+ └───────────────────────────────────────┘
+
+We have successfully completed a comprehensive audit of your engine's graphics pipelines, resource caches, threading models, input predictors, and inverse kinematics layers.
+If you want to continue hardening your systems, let me know:
+
+* Should we generate the fully corrected source code for MotionKDTree.cpp with optimized SAH categorization?
+* Would you like me to rewrite FootPlantingSystem.cpp with complete statistical Schmitt-Trigger logic?
+* Are there any other components or shaders (like your character animation graph or shadow map cascades) you would like to audit next?
+
+
+

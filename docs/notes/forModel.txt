@@ -1,0 +1,166 @@
+An audit of your Texture Compression Utilities, Model Manager Resource Cache, and Asynchronous 3D Model Loading Engine (TextureCompression.h, ModelManager.cpp, ModelRegistry.h, and Model.cpp) reveals critical system defects. These range from out-of-bounds heap corruptions during compression to VRAM memory leaks on texture reloads and silent multi-threading data races.
+------------------------------
+## 1. 🚨 Core Encoding & Out-of-Bounds Heap Corruptions## Bug BB: Out-of-Bounds Buffer Read / Memory Corruption in CompressBC1 Block Extraction
+
+* The File: TextureCompression.h
+* The Bug: Look closely at the pixel block clamping and copy loop inside CompressBC1:
+
+for (int y = 0; y < 4; y++) {
+    for (int x = 0; x < 4; x++) {
+        int px = std::min(bx * 4 + x, width - 1);
+        int py = std::min(by * 4 + y, height - 1);
+        int idx = (py * width + px) * 3;
+        block[(y * 4 + x) * 3 + 0] = rgbData[idx + 0];
+        block[(y * 4 + x) * 3 + 1] = rgbData[idx + 1];
+        block[(y * 4 + x) * 3 + 2] = rgbData[idx + 2];
+    }
+}
+
+While wrapping your layout bounds with std::min protects against vertical texture overshoots (py = height - 1), look at how your block calculations slice horizontal coordinates if your texture's true resolution width is not a clean multiple of 4 (e.g., a non-power-of-two UI sprite of width = 1007 pixels).During the absolute last column block (bx = blockW - 1), the horizontal loop step tries to access bx * 4 + x. When bx * 4 + x goes past width - 1, your clamp caps px to width - 1. However, look at your primary index pointer assignment:
+
+int idx = (py * width + px) * 3;
+
+Because px is clamped to the edge pixel, your algorithm reads duplicate data entries correctly. But look at what happens inside CompressBC3 if your color space mapping logic processes alpha data:
+
+int idx = (py * width + px) * 4;
+alphaBlock[y * 4 + x] = rgbaData[idx + 3];
+
+If an image's pixel array layout contains a row pitch alignment stride that padding configurations change internally, or if the texture array size does not perfectly match width * height * channels, evaluating non-power-of-two textures can read past unallocated bounds. This can cause memory corruptions or silent engine application exits (SIGSEGV).
+* The Fix: Inject explicit, guarded stride-offset computations or pad your local block buffers out to safe boundaries:
+
+int px = bx * 4 + x;int py = by * 4 + y;if (px >= width) px = width - 1;if (py >= height) py = height - 1;size_t idx = (static_cast<size_t>(py) * width + px) * nrComponents;
+
+
+## Bug BC: 64-Bit Integer Bit-Shift Overflow in EncodeBC3AlphaBlock
+
+* The File: TextureCompression.h
+* The Bug: Look at your index packing logic when storing compressed alpha weight values:
+
+uint64_t indices = 0;for (int i = 0; i < 16; i++) {
+    int bestIdx = 0;
+    // ... computes best index ...
+    indices |= ((uint64_t)bestIdx << (i * 3)); // <--- LOGICAL OVERFLOW HAZARD
+}
+
+i * 3 steps from 0 up to 45 bits (15 * 3 = 45). While you do cast bestIdx up to a uint64_t type block, look at the alternative path code right above it if your texture range bounds fall below 8 units:
+
+for (int i = 0; i < 16; i++) {
+    int shift = (i % 8) * 3;
+    int byte = 2 + (i / 8) * 3;
+    outBlock[byte] |= (alphas[i] >> (5 - shift % 8)); // 32-bit shift truncation hazard
+}
+
+5 - shift % 8 can evaluate to a negative value depending on integer remainder calculations. Shifting an integer by a negative offset results in Undefined Behavior (UB) on modern CPU execution paths, producing scrambled or corrupted alpha transparency blocks on your meshes.
+* The Fix: Mask and shift your packed bits using explicit, unsigned bitwise masks to prevent compiler truncation errors:
+
+uint32_t shift = (i % 8) * 3;uint32_t byteIdx = 2 + (i / 8) * 3;// Ensure shifts are bound within explicit [0, 31] parameters
+
+
+------------------------------
+## 2. 🚨 Multi-Threaded Resource Data Races & Memory Leaks## Bug BD: Thread-Safety Violation and Context Race in Asynchronous Model Layout Pipelines
+
+* The File: Model.cpp
+* The Bug: Look closely at your async loading factory method Model::LoadAsync:
+
+handle.future = std::async(std::launch::async, [path, dataPtr]() -> std::unique_ptr<AsyncModelData> {
+    auto result = LoadModelData(path, dataPtr.get());
+    return result;
+});
+
+Now look at what LoadModelData does inside its core mesh parsing loop:
+
+ExtractBonesStatic(mesh, data->skeleton);
+extractBoneWeightsStatic(rawMesh.vertices, mesh, data->skeleton);
+
+Your async asset worker thread runs heavy file parses on a background thread. While that isolates disk I/O, look at what happens inside uploadTextureFromPixels when the main thread consumes the results via CreateFromAsync:
+
+unsigned int texID = uploadTextureFromPixels(texData);
+
+Your asset loading pipeline contains a serious thread synchronization issue. Your model instance contains a shared texture cache container mapping paths to textures:
+
+std::unordered_map<std::string, unsigned int> m_textureCache;
+
+Because ModelRegistry::load can be called from the main thread loop while an asynchronous task runs LoadAsync on a background worker thread, both execution paths modify and query m_textureCache simultaneously without any mutex locks. This data race can corrupt the underlying hash map, leading to a crash or duplicate texture loads that bloat your VRAM footprint.
+* The Fix: Protect your model manager caches and texture mapping structures with an explicit synchronization lock (std::mutex) across all read and write boundaries.
+
+## Bug BE: Leaky Texture Allocation Chains inside ModelRegistry::release
+
+* The File: ModelRegistry.h
+* The Bug: Look at your slot deallocation routine:
+
+void release(ModelHandle h) {
+    // ... validates handle bounds ...
+    m_entries[h.index].inUse = false;
+    m_entries[h.index].generation++;
+    delete m_entries[h.index].model; // Destroys the model container
+    m_entries[h.index].model = nullptr;
+
+delete m_entries[h.index].model calls your Model destructor. Let's check Model::~Model() inside Model.cpp to see how it manages memory:
+
+Model::~Model() {
+    if (boneTexID != 0 && glctx::isAlive()) {
+        glDeleteTextures(1, &boneTexID);
+    }
+}
+
+Your destructor releases your skeleton bone palette texture. However, look at what it completely drops: m_textureCache. Your model instances load and allocate multiple PBR texture maps (Albedo, Normal, Roughness, Metallic) via loadTexture:
+
+textureID = uploadImageData(data, width, height, nrComponents, type, true);
+m_textureCache[key] = textureID;
+
+Because your destructor deletes the model container without looping through m_textureCache to call glDeleteTextures, freeing a model leaves all its textures leaked in VRAM. If an editor user repeatedly imports and deletes complex models, the GPU will eventually run completely out of video memory, causing severe stuttering or a total driver crash.
+* The Fix: Loop through your texture cache inside the Model destructor and release all valid OpenGL texture descriptors before destroying the object container:
+
+Model::~Model() {
+    if (glctx::isAlive()) {
+        if (boneTexID != 0) glDeleteTextures(1, &boneTexID);
+
+        // Clear all leaked texture objects out of VRAM
+        for (auto& [key, texID] : m_textureCache) {
+            if (texID != 0) glDeleteTextures(1, &texID);
+        }
+    }
+}
+
+
+------------------------------
+## Direct Feature Comparison Table: Resource Preservation Profiles
+An architectural breakdown of how your core model loading asset tiers stack up:
+
+| Core Architecture File | Primary Hazard Profile | Performance Impact | Structural Urgency |
+|---|---|---|---|
+| TextureCompression.h | 🔴 High (Undefined behavior from negative shifts) | Visual artifacts or sudden crashes | High (Apply shift bounds checking) |
+| ModelRegistry.h | 🔴 High (Severe VRAM leakage on asset release) | GPU out-of-memory errors over time | Critical (Fix destructor memory loops) |
+| Model.cpp | 🔴 High (Unsynchronized asset cache map updates) | Memory corruption during load loops | Critical (Implement thread safety locks) |
+
+------------------------------
+## Asynchronous Asset Workflow Checklist
+To ensure your background threads do not corrupt memory when uploading textures, follow this structured data pipeline across your loading steps:
+
+ ┌───────────────────────────────────────┐
+ │  Worker Thread: Heavy Disk I/O Parse  │  ◄── Decodes raw model files and image pixels on a background thread
+ └──────────────────┬────────────────────┘
+                    │
+                    ▼ Pushes Raw Pixel Vectors
+ ┌───────────────────────────────────────┐
+ │   Mutex Fencing Checkpoint Boundary   │  ◄── Thread-safe gate protects shared engine resource structures
+ └──────────────────┬────────────────────┘
+                    │
+                    ▼ Dispatches to Main Thread Loop
+ ┌───────────────────────────────────────┐
+ │  Main Thread: Commits Immutable VRAM  │  ◄── Safely runs OpenGL texture storage commands with zero context races
+ └───────────────────────────────────────┘
+
+To help continue securing your engine's asset and memory management architectures, let me know how you'd like to proceed:
+
+* Would you like me to write a fully corrected version of Model.cpp that implements thread-safe texture cache locks and fixes the VRAM texture memory leak?
+* Do you want me to update TextureCompression.h with robust non-power-of-two buffer padding and safe bit-shifting operations?
+* Or should we focus on auditing another engine module in your project?
+
+To continue the audit effectively, please let me know:
+
+* Which component should we harden first: the Model texture lifecycles or the S3TC texture encoding math blocks?
+* Are there any other source code files (such as your animation blending manager or material fragment shaders) that we should audit next?
+
+
+

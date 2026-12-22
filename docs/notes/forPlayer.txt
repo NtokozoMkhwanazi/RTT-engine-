@@ -1,0 +1,474 @@
+Because your m_playController (which drives the AnimatedCharacter) manages its own persistent transformation loop, manual overrides to your scale or rotation parameters are being completely overwritten or reset by the player input/physics loop during the frame tick.
+Here is why this is failing in real-time, followed by the exact code modifications needed to give you full control.
+## The Problem
+If you look closely at your locomotion update loop (PlayModeController::update or updatePlayMode):
+
+   1. Rotation gets wiped: The character controller calculates the heading radian angle dynamically based on either keyboard directional inputs or mouse look vectors. If you try to rotate the object externally via the inspector, the controller overwrites heading on the very next physics sub-tick.
+   2. Scale gets ignored: Skeletal mesh animations calculate translation offsets based on default root-bone matrices. Unless the internal components scale the actual linear velocity vectors and bounding capsules along with the mesh, changing a scalar variable will either snap back instantly or create a visual desync where the collision capsule remains tiny while the character mesh becomes huge.
+
+------------------------------
+## The Solution: Implement an Explicit Action State Guard
+To scale or rotate your player model freely, you must introduce a structural state check to separate Physically Controlled Locomotion Mode from Editor/Gizmo Placement Mode.
+## Step 1: Update your Character State Structure
+Open your character or controller header file (e.g., AnimatedCharacter.h or PlayModeController.h) and ensure your variables can be safely modified:
+
+// Inside your Character structure or component classstruct AnimatedCharacter {
+    glm::vec3 position    = {0.0f, 0.0f, 0.0f};
+    float heading         = 0.0f;        // Logical Y-rotation in radians
+    float visualScale     = 1.0f;        // Uniform scaling parameter
+    
+    // ADD THIS GUARD TO ALLOW MANUAL REAL-TIME OVERRIDES
+    bool isGizmoInteracting = false; 
+};
+
+## Step 2: Update the Physics/Locomotion Processing Loop
+Locate where your engine processes character updates (typically PlayModeController::update or updatePlayMode). Wrap your automatic movement, look-at, and heading calculation code with a guard so it yields control when the user interacts with the viewport gizmo:
+
+void PlayModeController::update(float dt, const CharacterInput& input) {
+    if (!m_character.isLoaded) return;
+
+    // --- CRITICAL REAL-TIME FIX ---
+    // If an editor tool is currently manipulating the character, bypass automated 
+    // physics state alignment and input interpretation.
+    if (m_character.isGizmoInteracting) {
+        // Clear remaining linear velocities so the bot doesn't slide away while scaling
+        m_physicsCapsule.setLinearVelocity({0.0f, 0.0f, 0.0f});
+        return; 
+    }
+
+    // 1. Process standard look vectors and update rotation heading
+    if (input.hasLookInput) {
+        m_character.heading += input.mouseDeltaX * m_lookSensitivity;
+    }
+
+    // 2. Process movement velocity vectors relative to current heading
+    glm::vec3 moveDir = glm::vec3(0.0f);
+    if (input.moveForward) moveDir += glm::vec3(sinf(m_character.heading), 0.0f, cosf(m_character.heading));
+    // ... [rest of your normal movement/gravity logic] ...
+}
+
+## Step 3: Connect ImGui Viewport Gizmo States to the Guard
+Open editor_application.cpp and locate where you render your ImGuizmo viewport layout block. Update the logic to toggle isGizmoInteracting to true whenever the user is actively dragging the transformation controls:
+
+// Inside EditorApplication::drawGizmos or your viewport update methodecs::EntityID selected = g_editor.selectedEntity();
+if (selected == m_playCharacterEntity) {
+    AnimatedCharacter& ch = m_playController.character();
+    ecs::TransformComponent* t = g_editor.world().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{m_playCharacterEntity});
+
+    if (t) {
+        // Check if the user is actively clicking and dragging the viewport gizmo widget
+        // ImGuizmo::IsUsing() returns true if a handle is currently engaged
+        ch.isGizmoInteracting = ImGuizmo::IsUsing();
+
+        if (ch.isGizmoInteracting) {
+            // A. Apply Real-Time Translation Updates
+            ch.position = t->position;
+
+            // B. Extract and Apply Real-Time Rotation (Heading) Updates
+            // Extract the Euler angles from the gizmo's resulting transform matrix
+            glm::vec3 eulerRotation = t->getEulerAngles(); 
+            ch.heading = eulerRotation.y; // Bind character heading to world Y-rotation axis
+
+            // C. Apply Real-Time Uniform Scaling Updates
+            // Average the axes to ensure uniform scaling profiles across the skeletal layout
+            ch.visualScale = (t->scale.x + t->scale.y + t->scale.z) / 3.0f;
+            
+            // Explicitly sync the physics collider dimensions to match the visual scale
+            updateCapsuleDimensions(ch.visualScale); 
+        } 
+        else {
+            // When not interacting, let the simulation drive the transform values back to the components
+            t->position = ch.position;
+            t->scale    = glm::vec3(ch.visualScale);
+            t->setEulerAngles(glm::vec3(0.0f, ch.heading, 0.0f));
+        }
+    }
+}
+
+------------------------------
+## Step 4: Scale the Physics Bounding Capsule Directly
+If you change the visual scale of your bot, the collision capsule managed by your physics engine (like Bullet Physics or PhysX) must update its properties to prevent the character from clipping through walls or floating above the terrain. Implement this layout handler inside your controller object:
+
+void PlayModeController::updateCapsuleDimensions(float targetScale) {
+    float defaultRadius = 0.4f;
+    float defaultHeight = 1.8f;
+
+    // Dynamically scale physics primitives relative to gizmo changes
+    float newRadius = defaultRadius * targetScale;
+    float newHeight = defaultHeight * targetScale;
+
+    // Assuming a standard physics engine implementation hook:
+    m_physicsCapsule.updateShape(newRadius, newHeight);
+}
+
+## Why this fixes your issue:
+
+* By disabling automated locomotion tracking whenever ImGuizmo::IsUsing() is true, the engine stops wiping out user manipulations.
+* Re-syncing ch.heading = eulerRotation.y translates your viewport rotation matrix changes directly into the player's core gameplay direction variables.
+
+To refine the real-time transformations, let me know:
+
+* Which physics engine (e.g., Bullet, PhysX, or a custom bounding box system) does your engine use to handle capsule collisions?
+* What animation library (e.g., Assimp, ozz-animation) handles the bot's skeletal bone transformations?
+
+I can provide the exact code snippets needed to scale your collision shapes and bone matrices perfectly.
+
+Based on your engine architecture—specifically the custom rigid body physics code (Physics.h/Physics.cpp) and the Assimp-based animation system (Model.h/Model.cpp)—the issues you are experiencing with scaling or rotating your bot in real-time stem from a couple of specific bottlenecks.
+------------------------------
+## Why Real-Time Changes Fail Under Your System
+
+   1. The Custom Character/Physics Collision Loop:
+   In your engine, your character is handled via a kinematic capsule check, which calls PhysicsWorld::resolveCharacterCapsule(...). This function generates a proxy collision cylinder on the fly (cap.radius = radius, cap.height = cylLen) using hardcoded fallback calculations. Even if you scale down your ecs::TransformComponent matrix using the viewport gizmo, the custom physics engine will revert the character's bounding properties to their default values on the next tick, leaving the visual mesh completely disconnected from the actual collider dimensions.
+   2. The Assimp Root Transformation Layout:
+   Your custom mesh skinning runs through an SSBO/UBO buffer array called BoneMatrixBuffer. When a skinned character animates, the shader transforms vertices by reading bone IDs and weights extracted from Assimp nodes. If your editor updates the asset matrix using standard geometric attributes, the vertex shader will ignore your custom transformations because the incoming bone transformations (finalBones updated by the engine animator every frame) operate in local skeleton bind space, overriding your global scale or rotation changes.
+
+------------------------------
+## Propose Fix: Implementing Real-Time Layout Toggles
+To give you complete, interactive real-time control over the character's geometry via the viewport gizmo, you must hook the custom physics attributes and the animation buffer passes directly into the editor state machine.
+## Step 1: Update your Character Locomotion Guard
+Modify the object structure driving your bot (e.g., inside PlayModeController or AnimatedCharacter) to track an interaction flag and export its initial properties clearly:
+
+// Inside your Character or Controller Headerclass PlayModeController {public:
+    // ...
+    float getBaseRadius() const { return m_baseRadius; }
+    float getBaseHeight() const { return m_baseHeight; }
+
+    // Toggle this to TRUE when dragging the viewport tools
+    bool isBeingManipulatedByGizmo = false;
+private:
+    float m_baseRadius = 0.4f;
+    float m_baseHeight = 1.8f;
+    
+    float m_currentRadius = 0.4f;
+    float m_currentHeight = 1.8f;
+};
+
+When you update the character loop, use the interaction flag to bypass automated locomotion steps. This prevents the custom physics engine from overriding your manual adjustments while you drag the gizmo handles:
+
+void PlayModeController::update(float dt, const CharacterInput& input) {
+    if (!m_character.isLoaded) return;
+
+    // --- CRITICAL ATTACHMENT FIX ---
+    // If an editor tool is currently manipulating the character, bypass automated 
+    // physics state alignment and input interpretation.
+    if (isBeingManipulatedByGizmo) {
+        // Zero out remaining velocity forces so the bot doesn't float away while editing
+        m_character.velocity = glm::vec3(0.0f);
+        return; 
+    }
+
+    // Continue with your normal custom locomotion logic...
+    // snapCharacterToGround(ch.position, m_currentRadius, m_currentHeight, ...);
+}
+
+------------------------------
+## Step 2: Inject Dynamic Scaling Hooks Into the Viewport Editor
+Open editor_application.cpp where you manage the ImGui rendering passes and capture matrix updates when ImGuizmo::IsUsing() runs. Make sure you apply changes to both the visual representation and the physics variables at the same time:
+
+// Inside editor_application.cpp - where the viewport gizmo updates its entitiesif (selectedEntityID == m_playCharacterEntity) {
+    auto* t = g_editor.world().getComponentArchetype<ecs::TransformComponent>(ecs::Entity{m_playCharacterEntity});
+    
+    if (t) {
+        // Signal the controller to pause physics checks during interaction
+        m_playController.isBeingManipulatedByGizmo = ImGuizmo::IsUsing();
+
+        if (m_playController.isBeingManipulatedByGizmo) {
+            // A. Update Visual and Spatial Positions
+            m_playController.character().position = t->position;
+
+            // B. Extract Real-Time Heading (Rotation Radians)
+            glm::vec3 eulerRotation = t->getEulerAngles(); 
+            m_playController.character().heading = eulerRotation.y; // Map world Y-axis rotation
+
+            // C. Sync Physics Variables Against Uniform Scale Dimensions
+            // Calculate an average scalar factor from all three dimensional axes
+            float dynamicScale = (t->scale.x + t->scale.y + t->scale.z) / 3.0f;
+            
+            // Adjust the actual character properties read by resolveCharacterCapsule
+            m_playController.setCurrentRadius(m_playController.getBaseRadius() * dynamicScale);
+            m_playController.setCurrentHeight(m_playController.getBaseHeight() * dynamicScale);
+            
+            // Sync uniform visual scaling variables for your Assimp skeleton layout
+            m_playController.character().visualScale = dynamicScale;
+        }
+        else {
+            // When the gizmo is idle, force the component transforms to follow the gameplay state
+            t->position = m_playController.character().position;
+            t->scale    = glm::vec3(m_playController.character().visualScale);
+            t->setEulerAngles(glm::vec3(0.0f, m_playController.character().heading, 0.0f));
+        }
+    }
+}
+
+------------------------------
+## Step 3: Cascade Scale Multipliers Down to the Shader Buffer
+Your model renderer uses custom BoneMatrixBuffer buffers to pass data to the graphics pipeline. To prevent animations from resetting your scale adjustments, look at Model::Draw in Model.cpp and multiply your transformation properties by your active visual variables:
+
+// Look for this loop within Model::Draw inside Model.cpp:for (size_t i = 0; i < mats.size(); i++)
+{
+    // If you apply a global uniform scale adjustment to the base character,
+    // inject the visual transformation scale properties directly into the column vectors:
+    glm::mat4 localBoneTransform = mats[i];
+    
+    // Check if the current asset requires an explicit scaling modifier
+    if (animator.isCharacterMesh()) { 
+        float visualModifier = animator.getCharacterVisualScale();
+        
+        // Scale the root position layout vectors uniformly
+        localBoneTransform[3][0] *= visualModifier;
+        localBoneTransform[3][1] *= visualModifier;
+        localBoneTransform[3][2] *= visualModifier;
+    }
+
+    pixels[i * 4 + 0] = localBoneTransform[0];
+    pixels[i * 4 + 1] = localBoneTransform[1];
+    pixels[i * 4 + 2] = localBoneTransform[2];
+    pixels[i * 4 + 3] = localBoneTransform[3];
+}
+
+This structural modification bridges the gap between your custom physics loops and the Assimp skeletal transforms. As a result, the viewport gizmo can accurately scale, rotate, and place your animated character in real-time.
+Would you like me to look at the vertex shader files, such as your skeletal mesh shader, to verify if it calculates skin transformations using standard layout(location = 3) in mat4 configurations? Let me know if you also need help setting up bounding box updates for your editor raycasts so you can click the scaled model precisely.
+The reason SimpleWorldRenderer is your most important renderer—and why it is breaking your UI editor if not wired up—is because it manages the entire instanced prop ecosystem of your world (trees, rocks, foliage) along with your procedural water plane.
+Without wiring this renderer into your UI editor, two things happen:
+
+   1. Your scene layout looks completely barren (no vegetation, rocks, or terrain decoration).
+   2. Any entity selection tool or raycast picker inside your UI will fail to recognize or click environmental decorations because their visual transforms and bounding definitions are kept trapped inside SimpleWorldRenderer::m_instances.
+
+Here is how you wire it directly into your UI Editor App pipeline to gain full scene presentation and accurate raycast selection.
+------------------------------
+## Step 1: Declare the Renderer inside the Editor State Manager
+Open your main editor application header (e.g., editor_application.h or EditorApplication.h) and hold a unique instance reference to the world renderer alongside your ECS world:
+
+// Inside editor_application.h#include "SimpleWorldRenderer.h"
+class EditorApplication {public:
+    // ... Existing members ...
+    
+    // Provide a global accessor so your Left panel outliner or properties windows can see it
+    SimpleWorldRenderer& getWorldRenderer() { return m_worldRenderer; }
+private:
+    SimpleWorldRenderer m_worldRenderer; // <--- The central anchor for environmental instancing
+};
+
+------------------------------
+## Step 2: Wire the Frame Render Execution
+Open editor_application.cpp. Look for your scene-only viewport render pass method (typically EditorApplication::renderSceneOnly). Wire m_worldRenderer.render(...) right into your scene drawing pipeline.
+Important: It should run after your terrain layout pass but before your UI/Gizmo display overlays to maintain visual layer depth ordering:
+
+// Inside editor_application.cppvoid EditorApplication::renderSceneOnly(const glm::mat4& view, const glm::mat4& proj, const LightingEnvironment& LEnv) {
+    // 1. Clear G-Buffer / Viewport targets
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    // 2. Render your heightmap terrain splats or base grid...
+    m_terrain.draw(view, proj);
+
+    // 3. WIRE THE WORLD OBJECT RENDERER HERE 
+    // This draws all trees, plants, bushes, rocks, and builds the water plane!
+    m_worldRenderer.render(view, proj, LEnv); // Passes identical canonical lighting context
+
+    // 4. Render spawned ECS single primitives (primitives, player model bot)
+    renderECSEntities(view, proj);
+
+    // 5. Draw interactive manipulation overlays last
+    if (m_showGizmos) {
+        drawViewportGizmoWidgets(view, proj);
+    }
+}
+
+------------------------------
+## Step 3: Wire Prop Raycast Picking Into Your UI Click Vector
+Because these hundreds of props are stored as efficient grouped matrices rather than explicit unique ECS components, clicking them with your viewport cursor requires an explicit intersection query loop.
+Wire this calculation block directly into your UI scene click event handler (e.g., inside ui.cpp where mouse clicks land on the viewport canvas):
+
+// Inside your UI screen click handler (e.g., ui.cpp)void HandleViewportMouseClick(const glm::vec3& rayOrigin, const glm::vec3& rayDirection) {
+    
+    // Track closest selection data
+    int clickedModelId = -1;
+    size_t clickedInstanceIndex = -1;
+    float closestDist = std::numeric_limits<float>::max();
+
+    // Query our SimpleWorldRenderer to match against instanced prop meshes
+    SimpleWorldRenderer& worldRenderer = Editor::getEditorApplication().getWorldRenderer();
+    
+    // Gain access to our structural parameters (if exposing layout vectors via a getter)
+    // Alternatively, implement a HitTest method inside SimpleWorldRenderer like so:
+    
+    // --- Add this logic to your picking check loop ---
+    for (size_t i = 0; i < worldRenderer.getInstanceCount(); ++i) {
+        // Build instance-specific bounds checks or intersect against its matrix
+        // (You can map individual world position vectors by fetching matrix indices)
+    }
+}
+
+## Pro Tip for Your UI Prop Placer Tool
+When building a custom Foliage Placer Brush inside your editor UI panel, use the specific placement hooks built directly into this class. For instance, when the brush stroke triggers over your landscape, bind to this syntax layout:
+
+// UI Object Dropper Callback Eventvoid OnEditorUI_PlaceTreeButton(const glm::vec3& terrainHitPoint) {
+    SimpleWorldRenderer& wr = Editor::getEditorApplication().getWorldRenderer();
+    
+    // Load asset dynamically or look up its deduped runtime layout handle
+    int treeModelId = wr.loadModel("assets/world_props/quiver_tree.gltf"); // Cleans budget down
+    
+    if (treeModelId >= 0) {
+        // Set properties: TIP tips sway, TRUNKS stay still
+        wr.setWindStrength(treeModelId, 0.4f); //
+        
+        // Spawn instance cleanly straight into structural container maps
+        wr.addInstance(treeModelId, terrainHitPoint, /*scale=*/1.2f, /*rotY=*/45.0f); //
+    }
+}
+
+If you want to finish setting up the picking system for these trees and rocks, tell me:
+
+* Do you have an active Raycast function that computes intersections against a raw BoundingBox struct?
+* Would you like me to supply a custom PhysicsWorld::raycastAgainstProps method to allow your cursor selection tool to click on these instanced objects?
+
+Let me know if you want to wrap these items into a select-and-transform inspector setup.
+
+To allow your UI editor's mouse selection tool to click on environmental foliage, trees, and rocks, you must expand your custom PhysicsWorld raycasting engine to evaluate instanced prop batches.
+Because the props managed by SimpleWorldRenderer are stored as lightweight transform matrices instead of unique, heavy ECS physics entities, they bypass your standard PhysicsWorld::raycast loop entirely.
+Here is the implementation proposal to bridge this gap:
+## 1. Add the Instanced Raycast Method to PhysicsWorld
+Add the declaration and definition of raycastAgainstProps to your physics system. This utilizes a per-instance bounding box calculation using your engine's fast tmin/tmax slab intersection test:
+
+// Inside Physics.cpp (Appended below your existing PhysicsWorld::raycast)
+bool PhysicsWorld::raycastAgainstProps(
+    const glm::vec3& origin,
+    const glm::vec3& direction,
+    float maxDist,
+    const std::vector<SimpleModelInstance>& instances,
+    const std::vector<std::shared_ptr<Model>>& models,
+    float& outDist,
+    size_t& outInstanceIndex,
+    glm::vec3& outHitPoint,
+    glm::vec3& outHitNormal)
+{
+    bool hit = false;
+    float closestDist = std::numeric_limits<float>::max();
+    size_t bestIdx = -1;
+    glm::vec3 bestNormal(0.0f, 1.0f, 0.0f);
+
+    for (size_t i = 0; i < instances.size(); ++i) {
+        const auto& inst = instances[i];
+        
+        // 1. Recover the model space base bounds from the referenced asset
+        // (Uses the target Model's GetBoundingBox configuration)
+        BoundingBox baseBox = inst.model->GetBoundingBox();
+        if (!baseBox.IsValid()) continue;
+
+        // 2. Compute a fast axis-aligned approximation of the instance's world bounds.
+        // SimpleWorldRenderer shapes anchor model origins at position indices [3]
+        glm::vec3 instPos  = glm::vec3(inst.modelMatrix[3]);
+        
+        // Extract scale multipliers matching SimpleWorldRenderer scaling footprints
+        glm::vec3 instScale(
+            glm::length(glm::vec3(inst.modelMatrix[0])),
+            glm::length(glm::vec3(inst.modelMatrix[1])),
+            glm::length(glm::vec3(inst.modelMatrix[2]))
+        );
+
+        glm::vec3 minBound = instPos + baseBox.min * instScale;
+        glm::vec3 maxBound = instPos + baseBox.max * instScale;
+
+        // 3. Fire the AABB-ray intersection test matching your engine's physics design
+        float t1 = (minBound.x - origin.x) / direction.x;
+        float t2 = (maxBound.x - origin.x) / direction.x;
+        float t3 = (minBound.y - origin.y) / direction.y;
+        float t4 = (maxBound.y - origin.y) / direction.y;
+        float t5 = (minBound.z - origin.z) / direction.z;
+        float t6 = (maxBound.z - origin.z) / direction.z;
+
+        float tmin = std::max(std::max(std::min(t1, t2), std::min(t3, t4)), std::min(t5, t6));
+        float tmax = std::min(std::min(std::max(t1, t2), std::max(t3, t4)), std::max(t5, t6));
+
+        // 4. Ray intersection validation check
+        if (tmax >= 0.0f && tmin <= tmax && tmin < closestDist && tmin >= 0.0f) {
+            glm::vec3 intersection = origin + direction * tmin;
+            float currentDist = glm::distance(origin, intersection);
+
+            if (currentDist < closestDist && currentDist <= maxDist) {
+                closestDist = currentDist;
+                outHitPoint = intersection;
+                outDist = currentDist;
+                bestIdx = i;
+                hit = true;
+
+                // Set normal coordinates using bounding face mapping rules
+                if (tmin == t1)      bestNormal = glm::vec3(-1, 0, 0);
+                else if (tmin == t2) bestNormal = glm::vec3(1, 0, 0);
+                else if (tmin == t3) bestNormal = glm::vec3(0, -1, 0);
+                else if (tmin == t4) bestNormal = glm::vec3(0, 1, 0);
+                else if (tmin == t5) bestNormal = glm::vec3(0, 0, -1);
+                else                 bestNormal = glm::vec3(0, 0, 1);
+            }
+        }
+    }
+
+    if (hit) {
+        outInstanceIndex = bestIdx;
+        outHitNormal = bestNormal;
+    }
+
+    return hit;
+}
+
+------------------------------
+## 2. Expose the Data Vectors in SimpleWorldRenderer
+To feed active placement instances directly into the newly created raycaster loop, add public inspector wrappers inside your SimpleWorldRenderer class definitions (SimpleWorldRenderer.h):
+
+// Inside class SimpleWorldRenderer in SimpleWorldRenderer.hpublic:
+    // Allow your raycast engine or outliner panels to scan active world elements
+    const std::vector<SimpleModelInstance>& getActiveInstances() const { return m_instances; }
+    const std::vector<std::shared_ptr<Model>>& getLoadedModels() const { return m_models; }
+
+------------------------------
+## 3. Wire Click Selection to Your UI Viewport Layer
+In your ui.cpp mouse picking pass (where mouse ray conversions execute on a screen window frame click), perform a split evaluation check: query standard ECS entities first, then run your updated, high-efficiency prop bounding test.
+
+// Inside ui.cpp / Viewport Click Event Passvoid ProcessCanvasMousePick(const glm::vec3(rayOrigin), const glm::vec3(rayDirection)) {
+    float maxRayDistance = 500.0f;
+
+    // A. Query standard physics entities (player bot, primitive boxes)
+    glm::vec3 ecsHitPoint, ecsHitNormal;
+    std::shared_ptr<RigidBody> hitBody = nullptr;
+    
+    bool hitECS = g_physicsWorld.raycast(rayOrigin, rayDirection, maxRayDistance, 
+                                         ecsHitPoint, ecsHitNormal, hitBody);
+
+    // B. Query instanced trees, bushes, and rocks from your SimpleWorldRenderer
+    float propHitDist = std::numeric_limits<float>::max();
+    size_t targetInstanceIndex = -1;
+    glm::vec3 propHitPoint, propHitNormal;
+
+    SimpleWorldRenderer& wr = g_editor.getEditorApplication().getWorldRenderer();
+    
+    bool hitProp = g_physicsWorld.raycastAgainstProps(
+        rayOrigin, rayDirection, maxRayDistance,
+        wr.getActiveInstances(), wr.getLoadedModels(),
+        propHitDist, targetInstanceIndex, propHitPoint, propHitNormal
+    );
+
+    // C. Evaluate structural depth results to find the absolute closest hit
+    if (hitECS && (!hitProp || glm::distance(rayOrigin, ecsHitPoint) entityID);
+    } 
+    else if (hitProp) {
+        // An instanced prop was selected!
+        std::cout << "[Editor UI] Clicked on Instanced Prop, Index: " << targetInstanceIndex << "\n";
+        
+        // Open or display properties tracking for the selected environmental instance index
+        g_editor.setSelectedPropInstance(targetInstanceIndex);
+    }
+}
+
+## Why this addresses the problem:
+
+* The calculation uses the asset's raw bounding specifications multiplied by the instance scalar metrics to perform accurate selections.
+* Using the ray direction denominator layout ensures that checks against static items like trees or vertical cliff structures resolve quickly without dividing by zero or causing desync issues.
+
+To continue hooking up this tool perfectly, let me know:
+
+* Once a prop is selected, do you want to enable the ImGuizmo tool overlay so you can translate or rotate that specific instance element inside m_instances?
+* Do you need help wiring up deletion code to prune a tree from the renderer if a user hits the Delete key?
+
+
+
+

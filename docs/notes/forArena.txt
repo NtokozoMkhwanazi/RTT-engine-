@@ -1,0 +1,88 @@
+The shimmering, flickering, and missing faces on your procedural arena objects are caused by Depth Fighting (Z-Fighting).
+Your camera system is fine. The issue is happening because your engine is running two rendering pipelines simultaneously that are fighting over the exact same pixel depth space: the Deferred G-Buffer Pipeline (RenderPipeline::renderScene) and your Procedural Arena Pipeline (ArenaScene::render).
+Here is a breakdown of why this happens and how to fix it.
+------------------------------
+## The Cause: Why the Floor works, but Objects Shimmer
+If you look closely at RenderPipeline::renderScene in render_pipeline.cpp, your engine renders in a specific sequence when the deferred path is enabled:
+
+   1. Geometry Pass: Opaque scene elements write depth values into the deferred G-Buffer's depth renderbuffer (m_deferredRenderer->GetDepthRBO()).
+   2. SSAO & SSR Passes: These passes sample that depth data.
+   3. Lighting Pass: A full-screen quad draws the finished look into m_deferredRenderer->GetLightingFBO().
+   4. Blit/Copy: The finished, illuminated image is copied into your final viewport framebuffer (m_framebuffer), but only the color data is copied (GL_COLOR_BUFFER_BIT). The depth attachment is left behind empty.
+
+Right after this, your frame loop executes ArenaScene::render. Because the main viewport framebuffer (m_framebuffer) has no valid depth data, the arena objects have no historical landscape depth to test against. They draw perfectly fine against an empty background, but they flicker violently against each other, background props, or terrain, while missing random faces depending on draw order.
+------------------------------
+## The Solution: Blit the Depth Buffer
+To fix this, you need to copy the depth data from the deferred G-Buffer into the final viewport framebuffer right before drawing the forward overlays (like the arena elements or character stand-ins). This gives your forward passes access to the correct scene depth structure.
+## Step 1: Modify render_pipeline.cpp
+Open render_pipeline.cpp and locate the block inside RenderPipeline::renderScene where the deferred lighting result is copied over (around line 430–445).
+Modify the glBlitFramebuffer calls to include the GL_DEPTH_BUFFER_BIT flag mask, and make sure GL_NEAREST is used since depth cannot be linearly filtered.
+Find this block:
+
+// Copy the deferred lighting result into the PostProcess FBO or viewport FBOif (m_bloomEnabled && m_postProcess && m_postProcess->IsInitialized()) {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_deferredRenderer->GetGBufferFBO()); // Match source depth FBO
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_postProcess->GetSceneFBO());
+    glBlitFramebuffer(0, 0, m_viewportWidth, m_viewportHeight,
+                      0, 0, m_viewportWidth, m_viewportHeight,
+                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
+} else {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_deferredRenderer->GetGBufferFBO());
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_framebuffer);
+    glBlitFramebuffer(0, 0, m_viewportWidth, m_viewportHeight,
+                      0, 0, m_viewportWidth, m_viewportHeight,
+                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+
+Replace it with this corrected version:
+
+// FIX: Blit BOTH color and depth buffers so forward overlays (Arena) have precise scene contextif (m_bloomEnabled && m_postProcess && m_postProcess->IsInitialized()) {
+    // Read from the G-Buffer FBO because it holds the raw Depth Renderbuffer (DepthRBO)
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_deferredRenderer->GetGBufferFBO()); 
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_postProcess->GetSceneFBO());
+    
+    glBlitFramebuffer(0, 0, m_viewportWidth, m_viewportHeight,
+                      0, 0, m_viewportWidth, m_viewportHeight,
+                      GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+} else {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_deferredRenderer->GetGBufferFBO());
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_framebuffer);
+    
+    glBlitFramebuffer(0, 0, m_viewportWidth, m_viewportHeight,
+                      0, 0, m_viewportWidth, m_viewportHeight,
+                      GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+}
+
+------------------------------
+## Step 2: Ensure Proper Winding and Testing in Arena
+Now that the depth buffer is correctly copied over, verify that the ArenaScene::render function clears its states properly so it doesn't leak into the next rendering frame.
+Your current ArenaScene::render code in arena.cpp looks like this:
+
+glEnable(GL_DEPTH_TEST);
+glDepthFunc(GL_LESS);
+glEnable(GL_CULL_FACE);
+glCullFace(GL_BACK);
+
+glBindVertexArray(m_cubeVAO);
+glDrawElementsInstanced(...);
+
+Because this runs at the very end of the frame loop, ensure it explicitly re-enables depth writing (glDepthMask(GL_TRUE)) right before culling faces, in case a previous pass disabled it:
+
+// Inside arena.cpp -> ArenaScene::render
+glEnable(GL_DEPTH_TEST);
+glDepthMask(GL_TRUE); // FIX: Ensure depth writes are enabled for instanced overlays
+glDepthFunc(GL_LESS);
+glEnable(GL_CULL_FACE);
+glCullFace(GL_BACK);
+
+## Why this fully resolves the issue:
+
+   1. Solid Geometric Depth: By blitting GL_DEPTH_BUFFER_BIT from the G-Buffer, your arena cubes can now check if they are sitting behind or in front of existing elements (like terrain or actors).
+   2. Eliminates Self-Occlusion Artifacts: Forcing glDepthMask(GL_TRUE) alongside your index winding fix (idx array updates for CCW faces) ensures the hardware draws the front faces of the cubes first, completely blocking out the back faces.
+
+Let me know if this completely eliminates the shimmering effect inside the arena! If you notice any other visual issues, could you tell me:
+
+* Are the arena blocks still clipping through the floor plane at all?
+* Does the shimmer change or go away when you switch between Lit and Wireframe modes in the viewport?
+
+
+

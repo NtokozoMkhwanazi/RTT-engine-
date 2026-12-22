@@ -1,0 +1,407 @@
+Here is the breakdown of the bugs in your code, specifically targeting the ImGui conflicting ID issues that are causing components to malfunction, disappear, or trigger incorrect actions, alongside several critical engineering bugs.
+------------------------------
+## 1. 🪲 The ImGui ID Conflicts & Hashing Bugs (Major UI Fixes)
+ImGui derives IDs by hashing your label strings. When multiple elements in the same scope share a name (or use a blank ## name), their IDs collide.
+## Bug A: Duplicated Window Names (RenderRightPanel vs RenderDetailsPanel)
+
+* The Bug: In ui.cpp, both RenderRightPanel and RenderDetailsPanel call:
+
+UI::BeginFixedPanel("Details", pos, size) // in RenderRightPanel
+UI::BeginPanel("Details")                  // in RenderDetailsPanel
+
+ImGui maps active interactions to window titles. Having two windows open simultaneously named "Details" causes window focus fights, clipped inputs, and broken inputs on the right side of your editor panel.
+* The Fix: Change the panel name in RenderDetailsPanel to uniquely distinguish its window state:
+
+if (!UI::BeginPanel("Detailed Inspector Component")) { // Unique window string
+
+
+## Bug B: Collapsing Header vs ComboBox Menu Item Hashing Collisions
+
+* The Bug: Inside your RenderRightPanel, you render explicit headers for components:
+
+if (camComp && ImGui::CollapsingHeader("Camera", ...))if (light && ImGui::CollapsingHeader("Light", ...))
+
+Further down, your Add Component combo box creates items using the exact same strings:
+
+if (!hasCam && ImGui::MenuItem("Add Camera"))if (!hasLight && ImGui::MenuItem("Add Light"))
+
+Because both sets of widgets live inside the same structural parent window, clicking "Add Camera" will either fail to activate or accidentally toggle the fold-state of the "Camera" CollapsingHeader above it.
+* The Fix: Use explicit ID string segregation markers (##) inside your menu items:
+
+if (!hasCam && ImGui::MenuItem("Add Camera##MenuButton"))if (!hasLight && ImGui::MenuItem("Add Light##MenuButton"))
+
+
+## Bug C: Shared Loop IDs in Layer Toggles
+
+* The Bug: In RenderLeftPanel (under case 1), you loop through layers using an integer ID scope block:
+
+ImGui::PushID(i);// ...if (ImGui::Checkbox("##vis", &editor.uiState.layerVisible[i]))if (ImGui::Checkbox("##lock", &editor.uiState.layerLocked[i]))
+
+Because ##vis and ##lock are generic, empty-text identifiers, they can conflict across widgets if nested inside other temporary sub-groups.
+* The Fix: Inject explicit, unique semantic substrings to ensure clean hashes:
+
+if (ImGui::Checkbox("##layer_vis_", &editor.uiState.layerVisible[i]))if (ImGui::Checkbox("##layer_lock_", &editor.uiState.layerLocked[i]))
+
+
+------------------------------
+## 2. 🚨 Engine Architecture & Crash Bugs (Non-UI)## Bug D: Infinite Disk I/O / State-Desync Loop
+
+* The Bug: Inside RenderSceneDialogs, you have this code executing every single frame during your main UI update path:
+
+// Executing globally on every single tick frame loop!
+SaveGeoPanelState(editor.geoPanelState);
+LoadGeoPanelState(editor.geoPanelState);
+
+This creates massive storage bottlenecks by constantly hitting your hard drive or SSD to write and read config choices frame-by-frame, causing performance stuttering.
+* The Fix: Move state persistence out of the daily rendering loops and hook it strictly to contextual change triggers (e.g., when the user modifies gpsModeIndex inside the menu bar dropdown).
+
+## Bug E: Missing Return Value Validation in IsViewport3DHovered
+
+* The Bug: IsViewport3DHovered() walks up the window hierarchy:
+
+ImGuiWindow* hw = ctx->HoveredWindow;while (hw) {
+    if (hw->ID == g_viewportWindowID) return true;
+    hw = hw->ParentWindow;
+}
+
+If hw becomes a cyclic loop, or if an internal context switch happens, this loop will hang the application thread. More critically, if ctx->HoveredWindow is valid but your viewport was not rendered yet (g_viewportWindowID is 0), it may misidentify focus flags.
+
+------------------------------
+## 3. 🎯 Viewport Transform Interaction Bugs## Bug F: Inverted Movement Axis in EditorApplication::update
+
+* The Bug: In editor_application.cpp, your translation layout maps movement like this:
+
+if (ks.isKeyDown(GLFW_KEY_W)) move.y -= 1.0f;if (ks.isKeyDown(GLFW_KEY_S)) move.y += 1.0f;
+
+However, standard 3D forward calculations map look-vectors down the negative Z-axis. Modifying move.y in this format causes character physics configurations to flip unexpectedly under specific camera orientations.
+* The Fix: Keep control mappings consistent with your spatial layout by handling relative forward vectors uniformly.
+
+------------------------------
+## 🔧 Clean Structural Pattern for ImGui Elements
+To completely eradicate matching ID errors going forward, utilize explicit scoping wrappers (ImGui::PushID / ImGui::PopID) around every customized inspector or component generator chunk inside ui.cpp.
+For example, clean your TransformAxisRow like this:
+
+static void TransformAxisRow(const char* axis, float& value, float speed,
+                             float minV, float maxV, ImU32 axisColor) {
+    ImGui::PushID(axis); // Protects internal widgets from colliding with other axes
+    ImGui::PushStyleColor(ImGuiCol_Text, axisColor);
+    ImGui::Text("%s", axis);
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::DragFloat("##v", &value, speed, minV, maxV);
+    ImGui::PopID();
+}
+
+Would you like me to rewrite the RenderRightPanel and TransformAxisRow sections with these ID fixes fully implemented, or do you want to look into correcting the Save/Load file I/O loop next?
+
+Based on the additional code provided, several more critical bugs have been uncovered, including serious ImGui ID collisions, undefined behavior crashes, and infinite recursion states.
+Here is the breakdown of the newly identified bugs and how to fix them:
+------------------------------
+## 1. 🪲 Critical ImGui ID Conflicts (UI Malfunctions)## Bug G: Missing Loop IDs in RenderContentBrowserPanel Asset List
+
+* The Bug: Inside ui.cpp (RenderContentBrowserPanel), the asset browser iterates through files and draws rows using:
+
+if (ImGui::Selectable(editor.uiState.contentBrowserModels[i].c_str(), sel, ...))
+
+If you have models with identical filenames sitting in different asset folders (e.g., assets/characters/bot.fbx and assets/props/bot.fbx), contentBrowserModels[i] will evaluate to the same display name. ImGui hashes this text directly, causing both rows to light up simultaneously, selection triggers to stick, and double-clicks to target the wrong model file.
+* The Fix: Push the loop index i into the ImGui ID stack during iteration:
+
+ImGui::PushID(static_cast<int>(i));if (ImGui::Selectable(editor.uiState.contentBrowserModels[i].c_str(), sel, ...)) {
+    // ... selection and double-click logic
+}ImGui::PopID();
+
+
+## Bug H: Collapsing Header ID Clashes in RenderPlayModeDebug
+
+* The Bug: Inside RenderPlayModeDebug, you render an extended tree node:
+
+if (ImGui::TreeNode("Leg Diagnostics"))
+
+If this function is drawn inside the Details panel alongside other custom sub-systems that happen to use the string "Leg Diagnostics" as a structural header, their open/closed states hook to the same internal state.
+* The Fix: Inject a clean, localized namespace anchor:
+
+if (ImGui::TreeNode("##pm_debug_leg_diag", "Leg Diagnostics"))
+
+
+------------------------------
+## 2. 🚨 Critical Logic, Core Engine, & Crash Bugs## Bug I: Infinite Vector Growth in EditorConsole::Log (Memory Leak)
+
+* The Bug: Look closely at EditorConsole::Log in console.cpp:
+
+void Log(const std::string& text, int level) {
+    // ...
+    g_messages.push_back(msg);
+
+    // Keep only last 1000 messages
+    if (g_messages.size() > 1000) {
+        g_messages.erase(g_messages.begin());
+    }
+    // ...
+}
+
+Now look at EditorApplication::renderSceneOnly (editor_application.cpp line 386):
+
+if (g_editor.uiState.viewportDebugStats) {
+    EditorConsole::Log("[ViewportDebug] ...", 0);
+}
+
+When viewportDebugStats is active, it calls Log() every single frame. While the console limits itself to 1,000 items, g_messages.erase(g_messages.begin()) is an O(N) linear shifting operation on an std::vector. Shifting memory blocks 60 to 120 times per second causes immediate frame stuttering and high CPU overhead.
+* The Fix: Replace std::vector<LogMessage> with an std::deque<LogMessage>. A deque provides O(1) constant-time pops from the front, meaning discarding old logs is practically free.
+
+## Bug J: Undefined Behavior / Use-After-Free in AnimatedCharacter::loadLocomotion
+
+* The Bug: In AnimatedCharacter::loadLocomotion (AnimatedCharacter.h), the code resets the motion matcher, clears the old clips vector, and loads fresh clips:
+
+matcher_.reset();
+clips_.clear();
+clips_.resize(CLIP_SLOTS);// ... loads new files ...
+
+However, your contextDatabases_ map holds raw, non-owning aliases pointing to those identical Animation clip memory blocks:
+
+// From addClipToContext:
+contextDatabases_[idx]->AddAnimation(name, std::shared_ptr<Animation>(clips_[sf.second].get(), [](Animation*) {}), ...);
+
+By clearing clips_ before resetting contextDatabases_, the memory addresses inside the databases instantly transform into dangling pointers. If the lazy loading path fires a cross-fade match right during a model change, the system processes garbage animation memory, causing a segment fault (SIGSEGV) crash.
+* The Fix: Clear the entire database pipeline explicitly at the absolute top of loadLocomotion() before any allocation lists undergo a purge:
+
+matcher_.reset();for (auto& db : contextDatabases_) {
+    db.reset(); // Clear all non-owning database aliases first!
+}
+clips_.clear();
+
+
+## Bug K: Broken Trigonometry Conversion in ArenaScene::render
+
+* The Bug: In arena.cpp, light settings are set using raw world layout coordinates:
+
+m_shader->setVec3("uLightDir", glm::vec3(0.3f, 1.0f, 0.4f));
+
+Look at your custom Blinn-Phong vertex/fragment calculations in the embedded GLSL shader block:
+
+vec3 L = normalize(-uLightDir);float diff = max(dot(N, L), 0.0);
+
+Your light direction vector (0.3f, 1.0f, 0.4f) is not normalized. Passing an unnormalized directional vector to a lighting calculation breaks the mathematical assumptions of dot(N, L). This causes objects to appear excessively bright or dark depending on the camera's angle, altering material albedo intensities unpredictably.
+* The Fix: Ensure the vector is normalized directly on submission in arena.cpp:
+
+m_shader->setVec3("uLightDir", glm::normalize(glm::vec3(0.3f, 1.0f, 0.4f)));
+
+
+------------------------------
+## 3. 🛠️ Optimization: Hardening the CVar System (cvar.h)
+Your macro configuration variables register via a fluent builder pattern, which is great. However, your registration method takes raw pointers to volatile elements:
+
+CVar& reg(const std::string& name, float* f, float mn, float mx, const std::string& d = "")
+
+If an engine subsystem registers a temporary stack variable as a CVar during initialization and that module falls out of scope, the registry will attempt to draw or mutate a dead pointer, causing a crash. Ensure that only global static data or elements mapped to your EditorState structure cross your registration lines.
+## Summary of Recommended Actions
+
+   1. Apply ImGui::PushID(i) in the asset selection rows of RenderContentBrowserPanel.
+   2. Swap out std::vector for std::deque inside your console logger to maintain clean frame timings at high framerates.
+   3. Fix the deletion order cascade in loadLocomotion() to prevent memory corruption.
+
+Would you like me to supply a complete, refactored implementation of the AnimatedCharacter::loadLocomotion memory reset sequence, or should we look into adding support for your new CVar system inside the UI panel layout next?
+
+Based on the additional code provided, several more critical bugs have been uncovered, including serious ImGui ID collisions, undefined behavior crashes, and infinite recursion states.
+Here is the breakdown of the newly identified bugs and how to fix them:
+------------------------------
+## 1. 🪲 Critical ImGui ID Conflicts (UI Malfunctions)## Bug G: Missing Loop IDs in RenderContentBrowserPanel Asset List
+
+* The Bug: Inside ui.cpp (RenderContentBrowserPanel), the asset browser iterates through files and draws rows using:
+
+if (ImGui::Selectable(editor.uiState.contentBrowserModels[i].c_str(), sel, ...))
+
+If you have models with identical filenames sitting in different asset folders (e.g., assets/characters/bot.fbx and assets/props/bot.fbx), contentBrowserModels[i] will evaluate to the same display name. ImGui hashes this text directly, causing both rows to light up simultaneously, selection triggers to stick, and double-clicks to target the wrong model file.
+* The Fix: Push the loop index i into the ImGui ID stack during iteration:
+
+ImGui::PushID(static_cast<int>(i));if (ImGui::Selectable(editor.uiState.contentBrowserModels[i].c_str(), sel, ...)) {
+    // ... selection and double-click logic
+}ImGui::PopID();
+
+
+## Bug H: Collapsing Header ID Clashes in RenderPlayModeDebug
+
+* The Bug: Inside RenderPlayModeDebug, you render an extended tree node:
+
+if (ImGui::TreeNode("Leg Diagnostics"))
+
+If this function is drawn inside the Details panel alongside other custom sub-systems that happen to use the string "Leg Diagnostics" as a structural header, their open/closed states hook to the same internal state.
+* The Fix: Inject a clean, localized namespace anchor:
+
+if (ImGui::TreeNode("##pm_debug_leg_diag", "Leg Diagnostics"))
+
+
+------------------------------
+## 2. 🚨 Critical Logic, Core Engine, & Crash Bugs## Bug I: Infinite Vector Growth in EditorConsole::Log (Memory Leak)
+
+* The Bug: Look closely at EditorConsole::Log in console.cpp:
+
+void Log(const std::string& text, int level) {
+    // ...
+    g_messages.push_back(msg);
+
+    // Keep only last 1000 messages
+    if (g_messages.size() > 1000) {
+        g_messages.erase(g_messages.begin());
+    }
+    // ...
+}
+
+Now look at EditorApplication::renderSceneOnly (editor_application.cpp line 386):
+
+if (g_editor.uiState.viewportDebugStats) {
+    EditorConsole::Log("[ViewportDebug] ...", 0);
+}
+
+When viewportDebugStats is active, it calls Log() every single frame. While the console limits itself to 1,000 items, g_messages.erase(g_messages.begin()) is an O(N) linear shifting operation on an std::vector. Shifting memory blocks 60 to 120 times per second causes immediate frame stuttering and high CPU overhead.
+* The Fix: Replace std::vector<LogMessage> with an std::deque<LogMessage>. A deque provides O(1) constant-time pops from the front, meaning discarding old logs is practically free.
+
+## Bug J: Undefined Behavior / Use-After-Free in AnimatedCharacter::loadLocomotion
+
+* The Bug: In AnimatedCharacter::loadLocomotion (AnimatedCharacter.h), the code resets the motion matcher, clears the old clips vector, and loads fresh clips:
+
+matcher_.reset();
+clips_.clear();
+clips_.resize(CLIP_SLOTS);// ... loads new files ...
+
+However, your contextDatabases_ map holds raw, non-owning aliases pointing to those identical Animation clip memory blocks:
+
+// From addClipToContext:
+contextDatabases_[idx]->AddAnimation(name, std::shared_ptr<Animation>(clips_[sf.second].get(), [](Animation*) {}), ...);
+
+By clearing clips_ before resetting contextDatabases_, the memory addresses inside the databases instantly transform into dangling pointers. If the lazy loading path fires a cross-fade match right during a model change, the system processes garbage animation memory, causing a segment fault (SIGSEGV) crash.
+* The Fix: Clear the entire database pipeline explicitly at the absolute top of loadLocomotion() before any allocation lists undergo a purge:
+
+matcher_.reset();for (auto& db : contextDatabases_) {
+    db.reset(); // Clear all non-owning database aliases first!
+}
+clips_.clear();
+
+
+## Bug K: Broken Trigonometry Conversion in ArenaScene::render
+
+* The Bug: In arena.cpp, light settings are set using raw world layout coordinates:
+
+m_shader->setVec3("uLightDir", glm::vec3(0.3f, 1.0f, 0.4f));
+
+Look at your custom Blinn-Phong vertex/fragment calculations in the embedded GLSL shader block:
+
+vec3 L = normalize(-uLightDir);float diff = max(dot(N, L), 0.0);
+
+Your light direction vector (0.3f, 1.0f, 0.4f) is not normalized. Passing an unnormalized directional vector to a lighting calculation breaks the mathematical assumptions of dot(N, L). This causes objects to appear excessively bright or dark depending on the camera's angle, altering material albedo intensities unpredictably.
+* The Fix: Ensure the vector is normalized directly on submission in arena.cpp:
+
+m_shader->setVec3("uLightDir", glm::normalize(glm::vec3(0.3f, 1.0f, 0.4f)));
+
+
+------------------------------
+## 3. 🛠️ Optimization: Hardening the CVar System (cvar.h)
+Your macro configuration variables register via a fluent builder pattern, which is great. However, your registration method takes raw pointers to volatile elements:
+
+CVar& reg(const std::string& name, float* f, float mn, float mx, const std::string& d = "")
+
+If an engine subsystem registers a temporary stack variable as a CVar during initialization and that module falls out of scope, the registry will attempt to draw or mutate a dead pointer, causing a crash. Ensure that only global static data or elements mapped to your EditorState structure cross your registration lines.
+## Summary of Recommended Actions
+
+   1. Apply ImGui::PushID(i) in the asset selection rows of RenderContentBrowserPanel.
+   2. Swap out std::vector for std::deque inside your console logger to maintain clean frame timings at high framerates.
+   3. Fix the deletion order cascade in loadLocomotion() to prevent memory corruption.
+
+Would you like me to supply a complete, refactored implementation of the AnimatedCharacter::loadLocomotion memory reset sequence, or should we look into adding support for your new CVar system inside the UI panel layout next?
+
+Reviewing this fourth block of source code reveals three major system defects: an out-of-bounds array layout bug that corrupts procedural geometry, a silent scene graph accumulation leak, and a compilation-breaking naming mismatch.
+Here is the deep-dive analysis of these bugs and how to fix them:
+------------------------------
+## 1. 🚨 Critical Out-of-Bounds Index Buffer Corruption (High Severity)## Bug P: Hardcoded Index Arrays Mismatch in MeshBuilder::CreateCube
+
+* The Bug: Look closely at MeshBuilder::CreateCube inside mesh_builder.cpp. Your hardcoded indices array idx starts off normally but rapidly breaks its upper bounds:
+
+unsigned int idx[] = {
+    0,1,2,2,3,4,5, 6,7,7,8,9, 10,11,12,12,13,14,
+    15,16,17,17,18,19, 20,21,22,22,23,24, 25,26,27,27,28,29,
+    30,31,32,32,33,34, 35,36,37,37,38,39
+};
+
+Now look at your raw vertex buffer verts immediately above it. It contains exactly 6 faces × 4 vertices per face × 8 floats per vertex = 48 vertices total (numbered indices 0 to 47).However, your idx array lists integer values up to 39. By mapping your index pointers with hardcoded offsets that fail to reach vertex positions 40 through 47, you completely drop entire face triangles during execution. This leaves your cube structurally broken and physically open. More critically, you hardcode:
+
+mesh.indexCount = 36;
+
+But your idx array contains 48 elements. When glDrawElements tries to consume 36 indices, it cuts off early; if it tries to draw the full shape, it samples uninitialized indices past your literal array bounds, leading to severe visual artifacting or a driver segmentation crash.
+* The Fix: Rewrite the idx block to perfectly define a standard 2-triangle per-face mapping (6 elements per face × 6 faces = 36 elements total) tracking your actual quad vertices:
+
+unsigned int idx[] = {
+     0,  1,  2,  2,  3,  0, // -Z Face
+     4,  5,  6,  6,  7,  4, // +Z Face
+     8,  9, 10, 10, 11,  8, // -X Face
+    12, 13, 14, 14, 15, 12, // +X Face
+    16, 17, 18, 18, 19, 16, // -Y Face
+    20, 21, 22, 22, 23, 20  // +Y Face
+};
+mesh.indexCount = 36;
+
+
+------------------------------
+## 2. 🪲 Scene Graph Serialization Accumulation Leak## Bug Q: Exponential Duplicate Scaling in SceneManager::LoadScene
+
+* The Bug: Inside scene_manager.cpp, your entity loading loop attempts to map loaded items onto pre-existing names to update them in place:
+
+world.forEach<ecs::NameComponent>([&](ecs::EntityID id, ecs::NameComponent& n) {
+    if (existing == ecs::INVALID_ENTITY_ID && std::string(n.getName()) == name) {
+        existing = id;
+    }
+});
+
+However, look at the code executing immediately inside that conditional block if an matching name handle is found:
+
+if (existing != ecs::INVALID_ENTITY_ID) {
+    ecs::Entity ent{existing};
+    // ... restores transform positions ...
+    if (e.isMember("mesh")) {
+        world.addComponentArchetype<ecs::MeshComponent>(ent); // <--- CRITICAL LEAK!
+        // ...
+
+Because an archetype ECS moves an entity to a brand new memory layout pool when you add a component, calling addComponentArchetype<ecs::MeshComponent> on an entity that already possesses a MeshComponent causes your archetype manager to duplicate component allocations or leave behind stale component records. Every single time a user hits "Open Scene" or imports an environmental layout, entities accumulate duplicate archetype slices, inflating your frame memory footprints.
+* The Fix: Protect your component allocation routines with a structural check before migrating an existing entity:
+
+if (e.isMember("mesh")) {
+    if (!world.hasComponent<ecs::MeshComponent>(ent)) {
+        world.addComponentArchetype<ecs::MeshComponent>(ent);
+    }
+    if (auto* m = world.getComponentArchetype<ecs::MeshComponent>(ent)) {
+        // ... safely restore variables
+    }
+}
+
+
+------------------------------
+## 3. 🚨 Compilation-Breaking Namespace & Function Name Mismatch## Bug R: Typo in Namespace Deallocation Routines
+
+* The Bug: Take a look at your global setup and cleanup macros located at the bottom of mesh_builder.cpp:
+
+void CleanupAll() {
+    CleanupCube(g_cube);
+    CleanupSphere(g_sphere);
+    // ...
+}
+
+Now check your function declarations in mesh_builder.h:
+
+void CleanupCube(MeshData& mesh);void CleanupSphere(MeshData& mesh);
+
+However, look at how you actually implemented your base deallocation logic back on line 18 of mesh_builder.cpp:
+
+static void CleanupMesh(MeshData& mesh) { ... }
+
+Because you named your localized execution helper CleanupMesh but your global CleanupAll() loop attempts to invoke functions explicitly named CleanupCube, CleanupSphere, etc., your compiler will immediately throw a Symbol not found / undefined reference error during compilation.
+* The Fix: Ensure your function signatures match your header file perfectly by mapping your specific cleanups directly to your CleanupMesh helper:
+
+void CleanupCube(MeshData& mesh)   { CleanupMesh(mesh); }void CleanupSphere(MeshData& mesh) { CleanupMesh(mesh); }void CleanupPlane(MeshData& mesh)  { CleanupMesh(mesh); }void CleanupCylinder(MeshData& mesh) { CleanupMesh(mesh); }void CleanupCone(MeshData& mesh)   { CleanupMesh(mesh); }void CleanupTorus(MeshData& mesh)  { CleanupMesh(mesh); }
+
+
+To continue hardening your editor systems, tell me:
+
+* Would you like me to rewrite the full SceneManager::LoadScene validation structure to safely handle components without leaky archetype duplicates?
+* Should we focus on wiring your new EditorUI::ScenePanelConfig structures into your input manager next?
+
+
+

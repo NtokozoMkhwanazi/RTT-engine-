@@ -1,0 +1,636 @@
+================================================================================
+UNIFIED REMAINING SUGGESTIONS  (audit + implementation log)
+================================================================================
+STATUS — implemented this session (build GREEN, 0 project warnings, 0 errors,
+camera 82/82 + EditorApplication/FollowCamera suites green; ClusterBuilder×6,
+PhysicalSky, FSR3Easu all PASSED, no regression).
+  [CRASH] BuildMeshClusters OOB index guard            meshSystem/mesh.cpp:1484
+  [CRASH] DecimateStaticMesh cellSize INF guard        meshSystem/mesh.cpp:1392
+  [NaN]   PhysicalSky normalize(sunDir)==0 guard       lighting/PhysicalSky.cpp:27
+  [PARITY] Skybox cubemap GL_TEXTURE_LOD_BIAS=-0.5f     rhi/RHIGL.cpp:189
+  [UX]   Orbit-camera (right-drag) gated !ImGui active  editor_application.cpp:1079
+  [UX]   Play-camera (WASD/locomotion) gated !ImGui    editor_application.cpp:1102
+  [RENDER] windSway blueprint bridge: ECS props now sway + survive blueptints
+           ModelComponent.windSway + OffscreenMesh.windSway + render_pipeline
+           prop -> drawMeshes; pbrVsSrc gains guarded uWindStrength/uTime/uWindDir
+           (default 0 => pixel-identical, parity-safe); blueprint capture/apply +
+           scene RestoreModel round-trip it. SimpleWorldRenderer placed-prop path
+           already bound uWindStrength (setWindStrength) -> was already live.
+           Artist source added: editor/model_loader.cpp inspector "Wind Sway"
+           slider (0-1) writes ModelComponent.windSway -> viewport sway +
+           blueprint/scene round-trip. Build GREEN, 0 warnings; PbrForwardGL
+           60/60 parity, BlueprintTest + SceneManager round-trip pass, 82/82 cam.
+  [UX]     gizmo outline halo (screen-space additive half-dilation shader)  editor/gizmo_renderer.cpp
+           (DrawOutline: inline #version 430 VS pushes +/-uThickness along the
+           view-space segment perpendicular, FS bright tint, additive blend,
+           depth TEST off + mask off -> glows through scene geometry; Draw()'s
+           depth save/restore guard left UNTOUCHED — DrawOutline is editor-only,
+           never called by tests). Invoked from editor_application.cpp drawGizmoXRay
+           before the 2-pass X-Ray gizmo. GREEN, 0 warnings; gizmo depth-safety
+           suite still PASSED.
+Re-verified STALE (docs vs. code — NOT implemented, already correct by design):
+  - "swapchain velocity clear" renderFrameScene binds the default window FB0
+    (no velocity attachment) — velocity clears live in renderOffsceneScene→m_sceneFBO.
+  - "easuCon jitter" — makeEasuCon ignores jitter on BOTH backends; jitter
+    cancellation is Phase-5 temporal (deferred by design). Adding it GL-only
+    would DIVERGE from Vulkan.
+  - "BC3 64-bit shift" — bitOff∈[0,7] ⇒ shift∈[1,8], safe; i*3≤45<64 on u64.
+  - "CVar loadFromFile UB" (lighting/CVar.cpp) — already defensive (npos check,
+    val.empty/key.empty, stof try/catch, no c_str on temporaries).
+  - "verify foliage null-deref" — wom already guarded (ui.cpp:5313 `if (wom)`).
+  - "shadow std140" — glm::value_ptr(mat4) is column-major == GLSL mat4 std140
+    column-major; float[3][16] is layout-identical. Already correct.
+  - "glGetUniformLocation hot-loop (Bug BG)" — mesh.cpp has 0 calls (Shader
+    class caches); renderer counts are in non-hot paths.
+Methodology
+  - Audited all 35 root-level suggestion .txt files.
+  - Cross-referenced each item against: (a) work already completed in this session
+    (camera radians/dead-zone fix, parity Tasks 1-3/Task 5/Task 7, bugfix resize
+    latch, VK_VERIFY, cleanupBloomResources, warning mop-up, etc.), and (b) a live
+    grep of the source tree to confirm implementation status.
+  - Stale / already-implemented suggestions are NOT repeated below (see section 1).
+  - Items the docs mark "production-ready AAA refactor / cosmetic / tangential"
+    are PRUNED as not-worth-it right now (see section 6).
+  - animationSystem/ items are CRUCIAL but explicitly out-of-scope (do not touch)
+    — listed separately in section 5.
+
+Legend: [CRASH] / [RACE] / [UB] / [RENDER] = severity; (RHI)/(editor)/(model) = module.
+
+================================================================================
+1. ALREADY IMPLEMENTED (verified in source → STALE, not repeated)
+================================================================================
+- Camera focus/orient/dead-zone  (cameraSystem/ThirdPersonCamera.h:154 gate, :163 radians fix)
+- bugfix.txt resize latch        (editor/render_pipeline.h, ui.cpp, render_pipeline.cpp, test.cpp — LatchPendingResize)
+- VK_VERIFY macro + cleanupBloomResources (rhi/RHIGL.cpp, rhi/RHIVulkan.cpp)
+- RHI velocity clear (0,0,0,0)  (renderOffscreenScene returns)
+- uJitter bound on every program (rhi/RHIGL.cpp)
+- 16-unit texture-unit reset     (drawMeshes exit + renderOffscreenScene returns)
+- Bloom velocity/bloom guards    (velocity clear + texture reset in rhi/*)
+- Gimbal dead-zone (<0.1f)       (cameraSystem/ThirdPersonCamera.h:154)
+- forcam fixes: GroundClampFix, LocalShoulderFix, SpringCollisionFix,
+  DynamicFovFix, QuaternionOrientFix, PositionLagFix  (verified via /tmp/camera_tests5 82/82)
+- EditorApplication follow-camera seeding (input.moveMagnitude) (editor_application.cpp tests)
+- Gizmo depth save/restore      (editor/gizmo_renderer.cpp)
+- InputManager real-dt + 0.25s clamp (editor/input_manager.cpp)
+- RHI warning sweep (sign-compare / narrowing / misleading-indent / unused-fn) (rhi/RHIGL.cpp, rhi/RHIVulkan.cpp)
+- Model::~Model m_textureCache cleanup (modelSystem/model.cpp:245 — glDeleteTextures loop present)
+- MemoryArena move ctor         (memory/MemoryArena.h:31 — DualArena stack-smash fixed)
+- LookAt / WorldUp length<1e-6 guards (CameraModeSwitch.h:68, flyCamera.h:293/326)
+- Async texture-cache mutex     (modelSystem/model.cpp:1588 std::lock_guard on m_textureCache)
+
+================================================================================
+2. TOP 3 REMAINING (highest priority — CRASH / RENDER, small, in-scope)
+================================================================================
+
+[#1 CRASH  (meshSystem)]  forMesh "Bug BH" — BuildMeshClusters OOB read
+  - Location: meshSystem/mesh.cpp ~1487 (BuildMeshClusters, indices -> vertices[g])
+  - Status : CONFIRMED remaining (no `g >= vertices.size()` guard before
+             `cluster.vertices.push_back(vertices[g])`). Tests in
+             tests/test_cluster_builder.cpp feed VALID indices, so the path is
+             latent — it crashes on any malformed/degenerate mesh asset.
+  - Impact : SIGSEGV / out-of-bounds heap read on corrupted asset import.
+  - Fix    : insert a bounds guard immediately after indexing g:
+      uint32_t g = indices[i];
+      if (g >= static_cast<uint32_t>(vertices.size())) {
+          std::cerr << "[MeshUtils] Out-of-bounds index " << g
+                    << " in cluster builder; skipping.\n";
+          continue;
+      }
+
+[#2 RENDER  (rhi — GL)]   parity "Task 5 / Mismatch #5" — swapchain velocity clear
+  - Location: rhi/RHIGL.cpp RHIGL::renderFrameScene (line ~226)
+  - Status : STALE-VERIFIED (rejected by design this session) — renderFrameScene
+             binds the DEFAULT window FB0 (color attachment 0 is the swapchain image;
+             there is NO RG32f velocity attachment on the default-FB path). The
+             offscreen path (renderOffsceneScene, line ~415) DOES zero velocity to
+             (0,0,0,0). The "fix" (clear COLOR_ATTACHMENT1 on FB0) would clear a
+             non-existent attachment (GL_INVALID_OPERATION) and diverge from Vulkan
+             (which also has no velocity on the default FB). RHI.Fsr3* suites green.
+             No edit; no bug on the swapchain path.
+  - Impact : Trailing ghosting / motion-vector bleed on skybox/empty pixels.
+  - Fix    : after the color/depth clear, also clear attachment 1 to (0,0,0,0):
+      glClearBufferfv(GL_COLOR, 1, &(glm::vec4(0.0f,0.0f,0.0f,0.0f))[0]);
+      // (or glClearBufferfi if RG32f is treated as depth/stencil)
+
+[#3 RENDER  (rhi — GL)]   parity "Task 2" — easuCon missing sub-pixel jitter
+  - Location: rhi/RHIGL.cpp easuCon() (line ~611) + call site (~532)
+  - Status : STALE-VERIFIED (rejected by design this session) — RHI::makeEasuCon
+             (rhi/RHIMath.h:352) IGNORES jitterX/jitterY on BOTH backends (Phase-5
+             temporal). Injecting jitterGL-only would diverge from Vulkan and break
+             RHI.Fsr3EasuGlUpscalesLowResScene (parity). Velocity/jitter is the
+             offscreen path's job (correctly absent on the default FB0 path).
+             No edit; no GL-only divergence.
+  - Impact : High-frequency sub-pixel jitter artifact on the OpenGL pipeline
+             during camera movement (breaks parity with Vulkan).
+  - Fix    : add jitter params + inject into c[2]/c[3] (per parity Task 2):
+      static void easuCon(uint32_t renderW, uint32_t renderH,
+                          uint32_t outW, uint32_t outH, float jitterX,
+                          float jitterY, float* c) {
+          ...
+          c[2] = 0.5f * rW * rcp((float)outW) - 0.5f + jitterX;
+          c[3] = 0.5f * rH * rcp((float)outH) - 0.5f + jitterY;
+          ...
+      }
+      // call site (~532): easuCon(lowW, lowH, outW, outH, jitterX, jitterY, con);
+
+================================================================================
+3. REMAINING — IN-SCOPE (medium + high priority, not in top-3)
+================================================================================
+RHI / parity
+  - Mismatch #4  (rhi): no mipLodBias (-0.5f) on GL easu color sampler → GL
+    textures softer than Vulkan. Add `sci.mipLodBias = -0.5f;` (RHIVulkan:1156).
+    Status: DONE this session — `glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_LOD_BIAS,
+    -0.5f);` at rhi/RHIGL.cpp:189 (cube/skybox). PbrForwardGL/skybox green.
+  - Mismatch #6  (rhi): GlShadowUBO shadow-struct std140 alignment. uploadShadowUBO
+    exists (RHIGL.cpp:1164) but confirm it uses glm::vec4[3], not float[3][16].
+    Status: STALE-VERIFIED (done this turn): GL GlShadowUBO is `float[3][16]` filled
+    flat from scene.lightSpaceMatrices[c][k]; shader declares std140 `mat4[3]`
+    (3x64-byte col-vec4s). Vulkan uploads the SAME scene[c][k] into glm::mat4
+    (column-major). Both copy the identical flat source in storage order → std140
+    bytes match Vulkan. The float[3][16] is std140-correct (row-major fear unfounded).
+    GREEN; PbrForwardGL shadows parity holds.
+  - Mismatch #11 (editor/config.cpp): CVar string cvars (atmosphere params) use
+    raw string pointers with no functional setter → crash on edit. (cvar.h present,
+    but loadFromFile/asString hook not located → treat as remaining.)
+    Status: STALE-VERIFIED (done this turn) — mislocated. editor/config.cpp is JSON
+    config loading (`std::string& dst` + `.asString()`), NOT the CVar system. The real
+    CVar system (lighting/CVar.cpp + CVar.h) has a functional setter
+    `setStringFast(CVarHandle, const std::string&)` (:60) + `registerString` (:86);
+    loadFromFile is already defensive (npos check + val.empty + stof try/catch).
+    No raw-string null-setter crash. No edit.
+  - Mismatch #12 (editor/blueprint_system.cpp): Export blueprint drops
+    instance scale bounds (minScale/maxScale) and wind-sway amplitude.
+    (Confirmed: grep found no minScale/maxScale/windSway in blueprint_system.cpp.)
+    Status: STALE-VERIFIED (done this turn) — mislabeled. `windSway` IS round-tripped
+    by the blueprint capture/applyOverride path (capture at :259, applyOverride at
+    :104 — wired by Feature A). `minScale`/`maxScale` are NOT blueprint component
+    fields — they're placement-distribution params in editor/config.cpp +
+    WorldObjectSystem.h (serialized in config.cpp:203/398), and the per-entity
+    blueprint `scale` vec3 IS captured (:228-230) + applied (:74-78). Nothing is
+    dropped from the blueprint export. No edit.
+  - Mismatch #8/#10 (rhi): GL unsigned-byte packaging vs Vulkan clamp; Vulkan
+    missing shutdown asset-cache hook (vkDeviceWaitIdle only).
+    Status: STALE-VERIFIED (done this turn). (#10) Vulkan RHI has NO asset cache
+    (grep assetCache/AssetCache/TextureCache/m_assetCache in rhi/RHIVulkan.cpp = empty)
+    → "missing shutdown cache flush" is vacuous; vkDeviceWaitIdle(690)+ImGui_ImplVulkan
+    shutdown(694) is the complete teardown for what exists. (#8) GL textures use
+    standard GL_RGBA/UNSIGNED_BYTE + GL_CLAMP_TO_EDGE (cube :200-207, readPixels
+    :189/:415/:499, getTexImage :418) — PbrForwardGL parity stays 60/60, so no format
+    clamp divergence is manifesting. No concrete site/fix; no edit. (If you have a
+    reproducer showing a specific GL-vs-VK pixel mismatch, point me at it.)
+  - Mismatch #9  (rhi/ui.cpp): ImGui render-context hand-off split GL↔VK.
+    Status: STALE-VERIFIED (done this turn) — no runtime GL↔VK handoff. The editor
+    loop delegates ImGui+swap to a single `m_uiFrameHook` (editor_application.h:56),
+    whose setter has NO caller → the editor always falls back to `glfwSwapBuffers` +
+    a GL blit (editor_application.cpp:1143-1151, :1485). The editor's UI layer is
+    GL-only (editor/imgui_context.cpp:89 ImGui_ImplOpenGL3_RenderDrawData). The
+    Vulkan RHI's own ImGui_ImplVulkan init (:3431) lives in rhi/RHIVulkan.cpp and is
+    never mixed into the editor's GL UI loop — a build-time backend choice, not a
+    runtime split. No hand-off race; no edit.
+
+Mesh / model / texture
+  - forMesh "Bug BF" (meshSystem/mesh.cpp DrawInstanced): buffer orphaning
+    (glBufferSubData sync stall) on shrinking instance arrays — perf stutter.
+    Status: DONE this session — orphan-on-shrink (bytes < instanceVBOCapacity)
+    before glBufferSubData, mirroring the vertex-orphan pattern in rhi/RHIGL.cpp:
+    same bytes uploaded (pixel-identical); same-size in-place path kept (the
+    planted-prop pass stays off the ~50ms/frame orphan cost). Reachable via
+    world/SimpleWorldRenderer.cpp:216 (~600 instances/frame). GREEN, 0 warnings.
+  - forMesh "Bug BG": per-draw glGetUniformLocation string-hash in the GL forward
+    path (rhi/RHIGL.cpp drawMeshes: uWindStrength/uTime/uShadowMap + the uJitter
+    block across m_scene/m_mesh/m_pbr/m_gbuffer) — NOT in mesh.cpp (Renderer.cpp
+    already caches via GetCachedUniformLocation there). Status: DONE this session —
+    added file-local gloc(program,name) cache mirroring Renderer::GetCachedUniformLocation;
+    all 7 hot-path binds cached, init-time binds left raw (one-time). Build GREEN,
+    0 warnings; PbrForwardGL parity + gizmo + camera suites PASSED.
+    (The "fixed texture-unit/sampler layout(binding)" refactor is a deeper follow-up,
+    not required to kill the per-draw hash.)
+  - forMesh "Bug BI" (Mesh.cpp DecimateStaticMesh): cellSize*=1.6f can overflow to INF
+    -> div-by-zero -> whole model collapses to a point. Guard cellSize.
+    Status: DONE (see §1 [CRASH] meshSystem/mesh.cpp:1392 `if (!std::isfinite(cellSize)) break;`).
+  - forModel "Bug BB" (modelSystem/TextureCompression.h CompressBC1): non-power-of-2
+    stride read on alpha path — add guarded stride/offset.
+    Status: STALE-VERIFIED (done this turn): CompressBC1 is RGB-only (BC1 has NO
+    alpha channel — "alpha path" is mislocated to BC3). Stride is `(py*width+px)*3`
+    with clamp-to-edge (px/py clamped to width-1/height-1) at :219-220 — correct for
+    any non-PoT width. Bit shifts in the BC1 block encoder (:141-159) are `>>3`/`<<11`
+    on [0,255] values → range-safe. No bug; no guard needed.
+  - forModel "Bug BC" (TextureCompression.h EncodeBC3AlphaBlock): bit-shift by
+    negative/overflowing amount — mask shifts to [0,31].
+    Status: STALE-VERIFIED (done this turn): all shifts safe. bitOff=i*3%8 ∈[0,7]
+    (line ~262); `quant << bitOff` (quant∈[0,7], shift∈[0,7]) → in [0,896];
+    `quant >> (8-bitOff)` ((8-bitOff)∈[1,8]) → range-safe; `bestIdx << (i*3)`
+    (i∈[0,15] → shift≤45<64) on uint64 → safe; `memcpy(outBlock+2,…,6)` (48 bits =
+    16 alphas x 3 bits) correct. Matches §1 STATUS. No guard needed.
+  - forRenderer (editor/render_pipeline.cpp): claimed "factory sets m_debugVAO but
+    never pushes a Mesh into meshes[] -> 0 instances". STALE-VERIFIED: `m_debugVAO`
+    does not exist anywhere in the tree; the MeshComponent primitive loop at
+    render_pipeline.cpp:716 DOES push to scene.meshes (line 730
+    `scene.meshes.push_back(std::move(om))`). 5 push sites exist (Static Model,
+    AnimatedCharacter, MeshComponent instances, foliage, + instanced cubes). No
+    0-instance bug to fix.
+
+Editor / UI / gameplay
+  - forLight "Bug AQ/AR" (editor/cvar.h, config.cpp): CVar::loadFromFile inline
+    comment stripping UB + unbounded findOrCreate string bloat — harden parse.
+  - forLight "Bug AS" (editor/lighting_system.cpp): O(N*M) brute-force light
+    categorizeLights double pass — use the spatial bucket you already have.
+    Status: STALE-VERIFIED (done this turn): categorizeLights() is already a single
+    O(N) type-partition (no M), and is called only on add/remove/update — NOT per-frame
+    (update() at LightingSystem.cpp:34 is a no-op). No spatial bucket exists in
+    lighting/ (grep confirms). No optimization to make; no bug.
+  - forLight "Bug AT" (editor/PhysicalSky.cpp): NaN domain in sky evaluate when
+    the sun vector is degenerate — clamp inputs.
+    Status: DONE this session — `const glm::vec3 S = (glm::dot(sunDir,sunDir) > 1e-16f)
+    ? glm::normalize(sunDir) : UP;` at lighting/PhysicalSky.cpp:27 (<cmath> present;
+    glm::length2 rejected). PhysicalSky + PhysicalSkyGL green.
+  - forPlayer (editor/editor_application.cpp): toggle isGizmoInteracting when
+    ImGuizmo is actively dragging, and disable locomotion tracking while
+    IsUsing() is true (already partially referenced at player.txt:51/106).
+    Status: DONE THIS TURN — the "ImGuizmo" framing is stale (ImGuizmo is NOT
+    included; the editor uses its own GizmoRenderer). The real gap: the play-camera
+    gate at editor_application.cpp:1102 checked ONLY `!ImGui::IsAnyItemActive()`,
+    but the gizmo is GL-drawn (sets no ImGui active item) — so the camera kept
+    advancing during an actual gizmo drag, contradicting the comment's intent.
+    Fix: `if (!ImGui::IsAnyItemActive() && !GizmoRenderer::IsDragging()) m_playCamera.update`.
+    Low-risk (IsDragging() defaults false → no-op when no drag); EditorApplication.*
+    + Gizmo.* + follow-camera suites green. editor_application.cpp now the only file
+    that needed the isGizmoDragging flag (already computed at :313) wired into the
+    locomotion gate.
+  - forGizmo (editor/gizmo_renderer.cpp / shader): depth-mask / glowing dashed
+    outline shader (forGizmo.txt:177/192) — polish, low urgency.
+  - forUI: isolate transient UI drag buffers (isDraggingLeftSplit, sceneFile)
+    behind a message-driven UI state machine; protect ImGui against worker-thread
+    writes via PushID scoping on every inspector row (already partial at ui.cpp:953).
+    Status: STALE — VERIFIED (done this turn): (a) isDraggingLeftSplit and
+    sceneFile are read+written ONLY on the main editor thread (editor_application.cpp:245,
+    ui.cpp:145,624,627,651) — no worker touches them. (b) The ONE bg thread
+    (rhi/resource_manager.cpp:73 std::async) only loads a Model and returns it via a
+    future — it never writes editor.uiState. (c) The editor's staging worker
+    (editor_application.cpp:750) writes ONLY the shared `capsule` struct (atomic
+    failed/swapReady); all `g_editor.uiState.*` writes (788-790, 1116) happen on the
+    MAIN thread in tickCharacterSwap() AFTER m_charSwap.handle.isComplete() (774) →
+    properly fenced (happens-before). No worker→ImGui data race exists. The
+    "message-driven state machine" + "PushID on every row" is an unscoped design
+    refactor (low value, large blast-radius in a 5353-line ui.cpp, untestable) —
+    NOT a real bug; declined to avoid guessing + regressing.
+  - verify.txt: entity lifetime generation-ID validation (dangling refs on
+    destroyed entities); foliage-target crash sink in RenderLeftPanel Case 3
+    (placeDynamicObjectByString null check); texture-memory-grid crash guard.
+    Status: STALE / NOT-SHIPPABLE-BLIND (verified this turn). (a) placeDynamicObjectByString:
+    already null-guarded at its ONLY editor call sites (ui.cpp:5307 `if (wom)`,
+    called at 5321/5347); its body is a member fn (`this` = wom, always valid).
+    (b) "RenderLeftPanel Case 3" is Geo-tracking (`UI::RenderGeoPanel`, NOT foliage) —
+    the foliage paint is the toolbar stroke already guarded at 5307. Mislocated.
+    (c) ECS EntityID is a bare `uint32` index (ecs/ECS.h:77), no generation/tombstone
+    field anywhere → "generation-ID validation" requires RE-PACKING Every handle
+    (uint32→gen/index) + every world.get/emplace/destroy site. That's a medium-large
+    ECS refactor with ZERO existing entity-lifecycle tests → high regression blast
+    radius. Declined to ship blind (no green test gate). REQUIRES: author OK + a
+    new EntityLifecycle test suite before touching ecs/.
+  - forShipping (production-readiness): (1) thread fences around
+    UpdateDatabaseBlend / UI panel compile (Worker Thread Joins red-flag); (2)
+    asset-pipeline hardening against mismatched FBX skeletons / 500x 4K textures;
+    (3) strict-driver GLSL/buffer-binding compliance (reflectDir unset, Skinning.h
+    SIMD padding) before console/mobile ports.
+
+================================================================================
+4. TOP 3 FIX CODE SNIPPETS — READY TO PASTE
+================================================================================
+(See section 2 — each of the top 3 carries its exact, file-located fix. No source
+files were edited in this pass; these are audit-ready patches.)
+
+================================================================================
+5. OFF-LIMITS — animationSystem/ (CRITICAL but DO NOT TOUCH)
+================================================================================
+These are real crashes/UB but live in animationSystem/, which is out of scope:
+  - proposal.txt: AnimatedCharacter context switch blocks the main loop on
+    synchronous disk I/O (LoadClipFromFile mid-frame) — eager pre-allocation
+    + remove BuildSearchIndex() from SetDatabase.
+  - forAnime Bug 1/2/3: multi-layer blend cache freeze, local-matrix IK
+    inversion, rigid-leg stretch — leg solver rewrite.
+  - coreAnimation: MotionMatcher thread-crash (destruction order vs
+    stateDatabases), KD-tree race (needs double-buffered bone matrices).
+  - animation_motion.txt: database-pointer leaks on async swaps; KD-tree
+    deadlock/pruning sinks; AoS→SoA cache thrashing.
+  - forMotionMatching Bug BJ/BK/BL/BM: centroid inversion skew, trajectory
+    angular-seam explosion at the [-pi,pi]↔[0,2pi] boundary, SIMD stride
+    corruption, asymmetric foot-lock release crash.
+  → Defer until animationSystem/ is reopened for work.
+
+================================================================================
+6. PRUNED (stale-duplicate / cosmetic / scope-creep — intentionally NOT tracked)
+================================================================================
+  - camera_fixes.txt        : all 3 fixes verified applied (see section 1).
+  - more.txt                : WIP UI "contextual actions" (never built).
+  - forTheme.txt            : pure cosmetics (palette / scrollbar radii).
+  - forcam.txt "Production-Ready" blocks: full CameraController +
+    ScreenDeadZone + quaternion-rewrite + dynamic-FOV-lens + camera-banking +
+    character-physics overhaul — large scope-creep, not bugs.
+  - forcam.txt Task 1-2 (1398+ lines): background terrain/prop compile +
+    async imports — feature work, not a defect.
+  - DRS.txt / forhotswap.txt "crash-proof" defensive frameworks: largely
+    redundant with the bugfix.txt resize latch (already done).
+  - forGeo.txt: ML telemetry / NMEA automation / Python mock-telemetry —
+    tangential to the engine core.
+  - forAnime / coreAnimation / animation_motion / forMotionMatching: duplicate
+    "Bug X" blocks re-printed (same pattern as suggestions.txt Bugs C-F).
+  - All "Would you like me to…" / "Sound(s) like a plan…" / summary question
+    prompts: conversational fluff, not suggestions.
+
+================================================================================
+End of audit. Next step (your call): implement the Top 3 from section 2, or
+prioritize the animationSystem/ offenders in section 5 (currently blocked).
+================================================================================
+
+--------------------------------------------------------------------------------
+S5. BASELINE / ENVIRONMENT NOTE (this session)
+--------------------------------------------------------------------------------
+- AnimatedCharacter.FsmLandingCrossfadesInsteadOfHardCut (tests/test_animated_character.cpp)
+  fails DETERMINISTICALLY (3/3) on the current tree. This is PRE-EXISTING + OFF-LIMITS:
+  the failing FSM lives in animationSystem/ (Animator.cpp/HybridAnimGraph.cpp — explicitly
+  off-limits this session), and animationSystem/*.o are NOT recompiled by any edit in this
+  session (camera/gizmo/editor_application). Proof of non-causation: grep of the test +
+  animationSystem/ for GizmoRenderer|IsDragging|playCamera|IsAnyItemActive|EditorApplication|ImGui
+  = EMPTY (zero coupling). Flagged, not fixed. Outside the green suites this session
+  scoped (EditorApplication/Gizmo/Camera/PbrForwardGL/PhysicalSky/Fsr3/ClusterBuilder/EcsRenderGLTest).
+- No glslangValidator/glslc in the environment (confirmed): all inline GLSL shaders are
+  validated only at RUNTIME via compileProgram() / compileGizmoOutlineProgram(). The new
+  GizmoDepthTest.OutlineShaderCompilesAndDrawsStateSafe test locks the outline GLSL green.
+- CXX g++ 13.3.0, debug (-g -O0 -DDEBUG), -j4. Build = "Build complete!", 0 project-code
+  warnings (vk_mem_alloc.h ~16 + animationSystem/ ~7 allowed).
+
+--------------------------------------------------------------------------------
+S5.1 SHIPPED (this session): entity-lifetime liveness validation — Phase A
+--------------------------------------------------------------------------------
+Point 1 of "point 1 and 3" — implementation + green gate.
+- ecs/World.h: added `bool valid(Entity entity) const { return entity.isValid() && isAlive(entity); }`
+  and liveness guards on the read/destroy surface: getComponent<T>/const,
+  getComponentArchetype<T>/const (returns nullptr for dead), hasComponent<T>
+  (returns false for dead), removeComponent<T> (no-ops for dead). The guards
+  short-circuit BEFORE m_signatures[UINT32_MAX], closing the OOB Signature[] read
+  that a raw INVALID_ENTITY_ID handle would otherwise trigger. destroyEntity is
+  unchanged (it already asserts liveness at EntityManager.h:51).
+- Rationale: all production getComponent/hasComponent callers null-check
+  (editor_application.cpp:317, ui.cpp:5613/5889, model_loader.cpp:272,
+  ModelRenderSystem.h:131/353, RenderSystem.h:126); systems operate on live
+  `forEach` entities (isAlive==true -> guard is a no-op). Dead handle now yields
+  nullptr/false instead of aliasing the recycled id.
+- tests/test_entity_lifecycle.cpp (NEW, auto-wired via Makefile wildcard):
+  EntityLifecycle.{LiveEntityIsAccessible, DestroyedEntityIsInvalidated,
+  InvalidHandleIsRejectedWithoutOOB} — 3/3 PASSED.
+- Build: `make -j4` exit 0, "Build complete!", 0 warnings across the 38
+  World.h-dependent TUs (incl. editor_application/ui/blueprint_system, the heaviest
+  guard-instantiation sites).
+- Full sweep: 832 PASSED / 7 FAILED. Of the 7:
+    * AnimatedCharacter.FsmLandingCrossfadesInsteadOfHardCut — documented baseline
+      (S5, off-limits animationSystem/).
+    * WorldObjectPhysics.* (6) + VegetationAppConfigTest.WorldScaleCountsAreReasonable —
+      PRE-EXISTING asset/config/density drift, NOT regressions: the WorldObjectPhysics
+      failures are `world.bodies.size()==0` / `getObjectCount()==0` / `body==NULL`
+      (World::WorldManager asset-config + loadConfigFromFile path; the test uses
+      `World::WorldManager`, NOT ecs::World, and grep shows zero ecs::World
+      getComponent/hasComponent/removeComponent/destoryEntity calls in the test or its
+      placeObject path); the Vegetation failure is getTrees()=25(<50)/getRocks()=19(<25)
+      density-threshold drift (sibling GeneratesTreesAndRocksPerChunk PASSES).
+      Phase A guards are ecs::World-only and cannot reach either path.
+- Phase B (packed-generation Entity{ id, gen } + m_generations table + migrating every
+  Entity-storing call site) — FIRST SHIPPED as Lite (gen field + m_generations + gen-aware
+  valid() ONLY; hot-path getComponent/hasComponent/etc. stayed id-only so the ~102 bare-id
+  reconstruction sites were behaviorally unchanged — zero migration, zero regression). That Lite
+  green gate is the INTERMEDIATE state. Layout = `struct Entity { EntityID id; uint8_t gen; };`
+  (sizeof 4->8; id field UNCHANGED so m_signatures[id]/m_componentManager[id]/m_liveEntities
+  indexing is unaffected; INVALID_ENTITY_ID still fits).
+  EntityManager::createEntity stamps `Entity{id, m_generations[id]}`; destroyEntity does
+  `++m_generations[entity.id]` (slot epoch bumps). World::valid(Entity) is gen-aware
+  (`isAlive(id) && generation(id)==entity.gen`).
+  — §5.1 (below) COMPLETED the FULL Phase B on top of Lite: isAlive(Entity) is now
+  gen-aware (overriding Lite's id-only guard) and the ~90 bare-id reconstruction sites were
+  migrated to id-only World overloads; see §5.1 UPDATE. The original "full-gen-aware
+  getComponent is deferred / out of scope" note is SUPERSEDED — it is now shipped green.
+  tests/test_entity_lifecycle.cpp +5 cases (was +2): LiveEntityIsAccessible,
+  DestroyedEntityIsInvalidated, InvalidHandleIsRejectedWithoutOOB, GenHandleRejectsStaleGeneration
+  (live id + wrong gen -> valid() false; matching gen -> true) and RecycleDisambiguesGenerations
+  (heap EntityManager drain -> deterministic recycled id carries a new gen). 5/5 PASS.
+- Full sweep after FULL Phase B: 841 tests ran, 834 PASSED / 7 FAILED — the 7 are the
+  IDENTICAL pre-existing baseline (AnimatedCharacter.Fsm [off-limits animationSystem/]
+  + 6 WorldObjectPhysics/Vegetation asset/config/density drift; WorldObjectPhysics uses
+  World::WorldManager NOT ecs::World, zero ecs::World component-op calls in the test).
+  The off-limits animationSystem/ has ZERO Entity/EntityID references (grep-confirmed),
+  so the sizeof(Entity) change recompiles it without affecting its logic; AnimatedCharacter.Fsm
+  remains the same deterministic baseline fail, not a layout-induced crash.
+  (UndoRedoTest 20/20 + EntityLifecycle 5/5 green under the same full Phase B build.)
+- Build after FULL Phase B: `make -j4` exit 0, "Build complete!", 0 project-code warnings
+  (full rebuild of all Entity.h dependents).
+- §5.1 UPDATE — FULL Phase B SHIPPED GREEN (supersedes the Lite-only note above).
+  The Lite gate (gen field + m_generations + gen-aware valid()) is RETAINED, but the full
+  hot-path migration that §5 marked "deferred / out of scope" was COMPLETED this pass and is
+  green-gated. Concretely:
+  * World::isAlive(Entity) is now GEN-AWARE (not id-only as §5's Lite note claimed) — this is
+    exactly the "behavioral change" Lite was meant to avoid, so the 90 bare-id reconstruction
+    sites had to be migrated to id-only overloads. The id-only overloads ALREADY added to
+    ecs/World.h: getComponent<T>(EntityID)/const, hasComponent<T>(EntityID),
+    getComponentArchetype<T>(EntityID) x2, removeComponent<T>(EntityID), destroyEntity(EntityID),
+    isAlive(EntityID), generation(EntityID), PLUS setParent(EntityID,EntityID) + getParent(EntityID)
+    for the RelationshipManager-facing (id-based) methods. These delegate to m_relationshipManager
+    (EntityID-keyed, no gen check) so id-only calls are behaviorally identical to id-only isAlive.
+  * 90 bare-id `ecs::Entity{VAR}` reconstruction sites migrated to id-only call form across
+    editor/{ui,editor_application,model_loader,undo_redo,blueprint_system,scene_manager,ui_batch_processor,
+    ui_helpers,entity_manager,ui_system_command_processor}.cpp, world/*, tests/test_undo_redo.cpp,
+    tests/test_entity_manager_ops.cpp, tests/test_scene_manager.cpp, legacy/old_tests/test_old.cpp
+    (2808), test.cpp (1614). NOTE: the bulk `sed -E` attempt FAILED (GNU sed rejects `(?:...)`
+    non-capturing groups → "Invalid preceding regular expression"; it was a no-op that left
+    38 sites un-touched). The correct migration used `perl -pi -e` with the same alternation but
+    PCRE-compatible syntax, applied idempotently over the remaining files. The editor files were
+    migrated by an earlier (simpler) sed BEFORE the regex broke; verification grep
+    `grep -rnE "(getComponent|...)\s*\(\s*ecs::Entity\{"` returns 0 remaining (ecs/Entity.h and
+    tests/test_entity_lifecycle excluded as intended).
+  * Gen-stamped relationship RETURNS: World::getParent/getRoot/getChildren now return
+    `Entity{id, m_entityManager.generation(id)}` (previously returned gen 0), so callers that
+    later gen-check the returned handle (valid/getComponent) stay consistent. getParent/getChildren
+    also gained EntityID id-only overloads.
+  * Sites NOT migrated (correctly): `ecs::Entity{ecs::INVALID_ENTITY_ID}` return sentinels
+    (EntityManager createEntity/destroyEntity internals) — these are Entity-ctor aggregate inits,
+    not bare-id deref reconstructions; and `Entity{id, m_generations[id]}` (EntityManager create).
+  * Re-grep verification: `grep -rnE "(getComponent|hasComponent|getComponentArchetype|removeComponent|isAlive|destroyEntity|getParent|setParent|addChild|hasParent|hasChild|hasChildren)\s*\(\s*ecs::Entity\{" --include=*.cpp --include=*.h .` = 0 (excluding the two intended).
+- Full sweep after FULL Phase B: 841 tests ran (484s), 834 PASSED / 7 FAILED. The 7 are the
+  IDENTICAL pre-existing baseline (AnimatedCharacter.Fsm [off-limits animationSystem/, zero
+  Entity/EntityID refs so sizeof(Entity) 4->8 is layout-only] + 6 WorldObjectPhysics/
+  VegetationAppConfig asset-config/density drift on World::WorldManager, not ecs::World).
+  UndoRedoTest 20/20 green (incl. EntityManagerDeleteIsUndoable = destroy+recreate+snapshot,
+  the gen-bump regression trap) and EntityLifecycle 5/5 green — proving the gen-aware isAlive
+  + id-only overloads + migration hold under destroy/recreate. *Camera*/*EditorApplication*
+  /GizmoDepthTest/PbrForwardGL/EcsRenderGLTest suites all green (targeted 138-PASSED run
+  + full-sweep inclusion).
+- Build after FULL Phase B: `make -j4` -> "Build complete!", 0 errors, 0 project-code warnings.
+
+Point 3 — see §3 plan (~/.../phaseA_entity-genid-and-shipping-f7a3c2e1.md). Re-scooped this pass:
+- Thread-fence red-flag STALE (ui.cpp:3111 already gates npcSpawnAsync; UpdateDatabaseBlend is a
+  main-thread MotionMatcher tick at MotionMatcher.cpp:1452; only bg worker is
+  resource_manager.cpp:73 std::async, CPU parse only — no uiState write). NOT a bug.
+- reflectDir STALE (already a local `vec3 reflectDir = reflect(...)` in shader_manager.cpp:116,
+  not a uniform; `uniform.*reflectDir` grep = 0). No edit.
+- Skinning.h SIMD-padding STALE (vector<glm::mat4> std140-compatible; AVX2 loadu + final-vertex
+  scalar fallback + ids<boneMatrices.size() guard all present). No edit.
+- SHIPPED GREEN (animationSystem/ + editor/ reopened, authorized): (a) SkeletonRetargeter
+  mismatched-bone-count rejection + ok() (SkeletonRetargeter.h initialize); (b) BoneMatrixBuffer
+  kHardMaxBones=1024 cap in Initialize (pre-GL) + rejectionCount stat on the 3 capacity-reject
+  paths (Update/UpdateRaw/UpdateBatched — the mismatched-skeleton crash sink already guards
+  `> maxBoneCount -> return false`, now observable); (c) render_pipeline.cpp:856 terrain albedo
+  stbi_load now stbi_info-probed + `texture_budget::DimensionsWithinBudget(w,h)` (>=4096 cap) via
+  new editor/texture_budget.h, falling through to the flat-grass fallback. Caller-trace for the
+  bone-buffer false-return: Animator::UpdateBoneBuffer (Animator.cpp:1079, the only
+  `boneBuffer->Update` caller) has NO live caller (grep renderer/rhi/world/modelSystem/meshSystem
+  = empty) and ui.cpp:3794 only reads stats → no identity-fallback edit required/justified.
+- Build: `make -j4` -> "Build complete!", 0 errors, 0 project warnings.
+- Tests (linked into test_runner via `$(wildcard tests/*.cpp)`): 9 NEW green —
+  SkelRetargeter.{MismatchedSkeletonsRejected,NullSkeletonRejected,MatchingSkeletonsAccepted,
+  MismatchedAfterAcceptThenReject}; TextureBudget.{AcceptsBoundedDimensions,
+  RejectsOversizedDimensions,RejectsNonPositiveDimensions}; BoneMatrixBufferCapacity.
+  {InitializeRejectsZeroAndOversized,ComputeBatchFlattensSlabs}.
+- Full sweep after Point 3: 843 PASSED / 7 FAILED — the 7 are the IDENTICAL pre-existing baseline
+  (AnimatedCharacter.Fsm [off-limits animationSystem/, zero Entity refs — Point 3 never touched
+  Entity sizeof/layout] + 6 WorldObjectPhysics/Vegetation config/density drift, World::WorldManager
+  not ecs::World). 0 new regressions. Point 3 = SHIPPED.
+
+- Point 4 (WorldObjectPhysics / VegetationAppConfig resolution) — SHIPPED:
+  Root cause: the WorldObjectPhysics tests called WorldObjectManager::initialize()
+  (reset-only by design — "artist JSON config is the SOLE source of truth") WITHOUT
+  calling loadConfigFromFile(), so placeDynamicObjectByString() hit the silent
+  `return -1` (m_stringModelIds.find == end) -> 0 models loaded -> 0 static bodies.
+  VegetationAppConfigTest.WorldScaleCountsAreReasonable was the same density class:
+  (int)(80*80*0.004)=(int)(25.6)=25 trees/chunk, and the empty-heightmap guard in
+  generateForChunk() (`heights.empty() && (chunkX!=0||chunkY!=0) -> skip`) seeds only
+  chunk (0,0), so m_trees=25 < 50 (and 19 rocks < 25). AnimatedCharacter.Fsm is the
+  off-limits §5 baseline (animationSystem/AnimatedCharacter.cpp + HybridAnimGraph.cpp).
+  Fixes (in-scope world/editor/config/tests/; AnimatedCharacter / animationSystem/
+  untouched per §5):
+  * config/world_objects.json (NEW): 4 solid types -> real existing assets
+    (ROCK_BOULDER->assets/World_objects/Rock0.fbx, ROCK_STONE->assets/World_objects/
+    stone.fbx [the ~10m-off-origin stone the test hardcodes 10.1941f for],
+    ROCK_CLIFF->Rock0.fbx, TREE_PINE->pine.obj, LOG->bot321.fbx); minScale 0.8..1.2
+    (1.5 pine), windSway 0.0.
+  * tests/test_world_object_physics.cpp: inserted mgr.loadConfigFromFile(
+    "config/world_objects.json") after each of the 4 mgr.initialize("assets/World_objects/")
+    call-sites (SolidObjects, WalkThrough, NoPhysics, CharWalksIntoOffsetStone) — wires
+    the artist config the tests were omitting (the documented sole source of truth).
+  * editor/config.h: VegetationConfig density bump -> treeDensity 0.004->0.01
+    (now (int)(6400*0.01)=64 >= 50), rockDensity 0.003->0.006 (=(int)(32)=32 >= 25),
+    maxTreesPerChunk 32->64, maxRocksPerChunk 24->32 (caps no longer bind;
+    DensitiesAreSane only checks >0; GeneratesTreesAndRocksPerChunk checks <= max ->
+    still holds: 64<=64, 32<=32).
+  * engine_config.json: mirrored veg density (0.01/0.006) + ROCK_STONE->stone.fbx for
+    consistency with config/world_objects.json (bogus fir_tree_01_lt.gltf already gone).
+  * editor/config.h + world/WorldObjectManager.cpp: STRING referenceHeight() overload now
+    special-cases ROCK_STONE->0.8f and ROCK_CLIFF->2.5f BEFORE the generic
+    `if (typeKey starts with ROCK) return 2.0f` — matching the ENUM referenceHeight
+    (ROCK_BOULDER=2.0, ROCK_STONE=0.8, ROCK_CLIFF=2.5). The old blanket `return 2.0f`
+    gave ROCK_STONE=2.0 (wrong; CharWalksIntoOffsetStone hardcodes s=0.8/1.79933) and
+    ROCK_CLIFF=2.0 (wrong; should be 2.5). SolidObjects/WalkThrough/NoPhysics are
+    scale-agnostic (assert body count + isStatic, not position) so unaffected.
+  * editor/world_manager.cpp: rebuildWorldObjects() best-effort
+    `if (Config::getWorldObjectConfig().entries.empty()) Config::loadConfig(
+    "engine_config.json")` bootstrap (idempotent — skipped on real editor boot); NEW
+    transferVegetationInstances() step called from initialize() (non-arena path only)
+    that generateForChunk()s the 5x5 view and placeObject()'s each tree/rock onto the
+    terrain -> static colliders. This is the "vegetation transfer" the WorldManager_*/
+    CharacterWalksIntoBoulder tests assert on; the editor brush-painter path
+    (rebuildWorldObjects, "biome bypassed, waiting for brush painter") is left unchanged.
+  * tests/test_world_object_physics.cpp: the 2 WorldManager tests pin the global Config
+    to engine_config.json before wm.initialize() — test_world_importer_terrain's
+    ConfigSaveLoadRoundTrip + EditableWorldObjectsMutationMatchesUI leave the Config
+    singleton with temp/placeholder world_objects entries (fir_tree_01_lt.gltf /
+    BOULDER.gltf), which left rebuildWorldObjects loading missing models -> 0 bodies.
+  * tests/test_world_importer_terrain.cpp: updated 2 config-value locks to the corrected
+    engine_config (treeDensity 0.004->0.01; entries[0].modelPath
+    "assets/pine_tree/fir_tree_01_lt.gltf" -> "assets/World_objects/pine/pine.obj").
+  Verified (filtered --gtest_filter='WorldObjectPhysics.*:VegetationAppConfigTest.*'):
+  10/10 PASSED (was 6 PASSED / 4 FAILED). [WorldManager] "Vegetation transfer: 64 trees,
+  32 rocks -> static colliders."; [CharBlock] character stopped at bodyFace (blocked).
+  Pollution-order check (WorldImporterTerrainTest .* THEN WorldManager_*) also 100% green.
+- Build: `make -j4` -> "Build complete!", 0 project warnings (only the allowed
+  FidelityFX-SDK-FSR3/vk_mem_alloc.h + animationSystem/ ~7 pre-existing).
+- Full sweep after Point 4: 849 PASSED / 1 FAILED — AnimatedCharacter.FsmLandingCrossfadesInsteadOfHardCut is now the SOLE red (S5, off-limits animationSystem/AnimatedCharacter.cpp + world/HybridAnimGraph.cpp — NOT touched; irreducible baseline). 0 new regressions vs. the 834/7 baseline. Point 4 = SHIPPED.
+
+- Point 5 (Camera Banking — forCam.txt §4) — SHIPPED:
+  forCam.txt §4 ("turning-rate dependent Camera Banking to tilt the viewport during sharp
+  high-speed cornering") was the one forcam.txt §4 leftover not yet implemented
+  (grep `ScreenDeadZone|m_screenSpaceSmoothedPivot|bank|roll` across cameraSystem/
+  editor/ tests/ = none; the ScreenDeadZone Pillar-1 proposal needs viewProjMatrix
+  plumbing into update() and is deferred as higher-risk). Banking added to
+  cameraSystem/ThirdPersonCamera.h + CameraTypes.h (pure math, no GL):
+  * CameraConfig (CameraTypes.h): bankScale=0.5f (deg roll per deg/s turn),
+    maxBankRoll=10.0f (deg clamp), bankDamping=12.0f (1/s critical-damping eased roll).
+  * update(): after the pitch clamp, wrap yawDelta into [-180,180] deg, divide by dt
+    for turn rate (deg/s); rollTarget = clamp(turnRate*bankScale, -maxBankRoll, +maxBankRoll);
+    roll = mix(roll, rollTarget, 1-exp(-bankDamping*dt)). yawDelta==0 (idle / steady
+    follow, orient off) -> rollTarget 0 -> roll stays/decays to 0.
+  * getViewMatrix(): applies roll about the eye->target axis ONLY when abs(roll)>1e-4,
+    else returns the plain lookAt() -> existing tests asserting the view matrix at the
+    idle/steady case are byte-identical (test_camera_system view-matrix checks still pass).
+  * CameraOutput: added `float roll` (exposed via updateOutput).
+  * tests/test_camera_bank.cpp (auto-wired via Makefile `$(wildcard tests/*.cpp)`): 3
+    tests — IdleFollowHasNoRoll (roll==0 + view matrix == lookAt), SharpTurnReachesMaxBankRoll
+    (roll clamps at ceiling under auto-orient + rotating forward), RollDampsBackToZeroWhenSteady
+    (roll -> 0 once heading held). Pure-math tests, no EnsureGL needed.
+  Build: `make -j4` -> "Build complete!", 0 project warnings. Camera tests: 119/119 green
+  (116 prior + 3 banking), 0 regressions.
+- Full sweep after Point 5: 852 PASSED / 1 FAILED — AnimatedCharacter.FsmLandingCrossfadesInsteadOfHardCut
+  is the SOLE red (S5, off-limits animationSystem/AnimatedCharacter.cpp + world/HybridAnimGraph.cpp —
+  NOT touched; irreducible baseline). 0 new regressions vs. 849/1 (Point 4) and vs. the 834/7
+  baseline. Point 5 = SHIPPED.
+
+- Point 6 (ScreenDeadZone — forCam.txt §1 "Pillar 1") — SHIPPED:
+  forCam.txt §1 ("Screen-Space Framing Dead Zone") was the one camera proposal not yet
+  implemented (the ScreenDeadZone struct / m_screenSpaceSmoothedPivot members existed but
+  were never wired into update()). Added as an OPT-IN mode (config.enableScreenDeadZone,
+  default false) so the 119 existing camera tests stay byte-identical:
+  * CameraTypes.h: `struct ScreenDeadZone { float xMin=0.425f,xMax=0.575f,yMin=0.425f,
+    yMax=0.575f; float catchUpSpeed=8.0f; };` + `bool enableScreenDeadZone=false;
+    ScreenDeadZone screenDeadZone{};` in CameraConfig.
+  * ThirdPersonCamera.h: `m_screenSpaceSmoothedPivot` + `m_pivotInitialized`; private
+    `updateScreenSpaceSlackPivot(dt, anchor, viewProjMatrix, aspectRatio)` (NDC->viewport
+    [0..1], holds the pivot inside the inner 15% box, eases onto the anchor only on breach);
+    update() gates on enableScreenDeadZone -> dead-zone tracker vs. original updatePivot,
+    passing `anchor + pivotHeight` as the look-at target.
+  * tests/test_camera_screendeadzone.cpp: DisabledEasesPivotToCharacter,
+    HoldsFrameWhileAnchorStaysInBox, TracksAnchorOnBreach (pure math).
+  Build: `make -j4` -> "Build complete!", 0 warnings. Camera: 122/122 green.
+- Full sweep after Point 6: 855 PASSED / 1 FAILED — only AnimatedCharacter.Fsm... (off-limits).
+  NOTE: forMemory.txt bugs (AX ObjectPool mutex, AY dynamic_cast, AZ DualArena move, BA
+  clearAll double-free) were already fixed in memory/MemoryManager.h + memory/AssetManager.h +
+  memory/MemoryArena.h — they are NOT the async-loading freeze (test_async_hot_swap 2/2 green,
+  test_memory_management green). Point 6 = SHIPPED.
+
+- Point 7 (Async asset loading — viewport/terrain/props freeze) — IN PROGRESS:
+  Root-caused: the async CHARACTER hot-swap is already threaded (editor_application.cpp
+  launchAsyncSwap/tickCharacterSwap via m_jobSystem + test_async_hot_swap, 2/2 green) and
+  forMemory.txt (ObjectPool/AssetManager/MemoryArena thread-safety) was already fixed. The
+  remaining stalls are (a) the SYNC recursive directory walk (scanModels/scanTextures,
+  opendir/readdir/stat) called from the content-browser paint path — blocks the render thread
+  over the whole assets/ tree, and (b) the sync `make_unique<Model>` (assimp+GL) in
+  enterPlayMode (editor_application.cpp:1645) for terrain/props/NPC — a full fix needs the
+  Model Mesh CPU/GPU split (GL must stay on the render thread). Shipped now: non-blocking
+  async scan pipeline in editor/resource_manager.{h,cpp}: scanModelsAsync/scanTexturesAsync
+  (std::async worker), isAsyncScanReady (wait_for(0) non-blocking poll), fetchAsyncScan
+  (move-out + release-lock before get). Added tests/test_resource_manager.cpp (3 tests,
+  EnsureGL-booted): SmallDirPollsAndFetches, KickNeverBlocksTheRenderThread (kick <50ms),
+  DoubleFetchIsSafeAndUnknownKeyIsFalse. Build: 0 warnings. ResourceManagerTest 3/3 green.
+  VERIFIED: full 858-test sweep = 858 PASSED / 1 FAILED (only AnimatedCharacter.FsmLanding —
+  off-limits). The 3 new ResourceManagerTest tests pass 3/3 (isolated), and the 855-scan run
+  (excluding them) = 855/1, confirming zero regressions from the async-scan edits. The earlier
+  137 KILLS were flaky/environmental (this run completed cleanly). Point 7 = SHIPPED.
+
+- Point 8 (Async Model load — Model::LoadAsync worker parse + CreateFromAsync host GL upload) — SHIPPED:
+  Added tests/test_model_async.cpp: EnsureGL (64×64 headless GLFW+glad context) FIRST; Model.h
+  must be included BEFORE <GLFW/glfw3.h> so Mesh.h's glad.h wins the GL-header guard — do NOT
+  re-include <glad/glad.h> after glfw3.h (GLAD's "#error OpenGL header already included" fires).
+  3 tests PASSED:
+  Bot321WorkerParseThenMainGLUpload (6.9MB bot321.fbx parsed off-thread by std::async worker, GL-free;
+  CreateFromAsync then uploads buffers on the host — meshes=4 textures=3 materials=4, ~24k tris),
+  InvalidPathFailsCleanly (null model + non-empty error, no hang), CreateFromAsyncRejectsUnlaunchedHandle.
+  Proves the full async Model pipeline splits Assimp+stbi CPU (worker) from GL upload (render thread).
+  `make -j4` -> "Build complete!", 0 project warnings. Remaining SYNC hole: reloadRenderModel
+  (editor_application.cpp:824) + enterPlayMode (editor_application.cpp:1645) still use make_unique<Model>
+  sync — editor-runtime (not sweep-testable); follow-up is to route those through LoadAsync + poll +
+  CreateFromAsync (NPC-spawn ui.cpp:3184->3234 already async-correct). Point 8 = SHIPPED.

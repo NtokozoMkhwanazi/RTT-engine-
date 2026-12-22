@@ -1,0 +1,49 @@
+The reason your terrain is invisible (even though it physically exists and your bot is climbing its collision slopes) comes down to a primitive type mismatch between your mesh generator and your rendering pipeline.
+
+The Root Cause
+
+Looking at Terrain::renderSplat in your source code:
+cpp
+const GLenum prim = terrainSplatTessEnabled() ? GL_PATCHES : GL_TRIANGLES;
+for (const auto* chunk : visibleChunks) {
+    glBindVertexArray(chunk->getVAO());
+    glDrawElements(prim, chunk->getIndexCount(), GL_UNSIGNED_INT, nullptr);
+}
+Use code with caution.
+If you have GPU Tessellation enabled (i.e., Tessellation Outer or Inner sliders in your UI are set above 0.0), the rendering pipeline dynamically changes the drawing primitive type to GL_PATCHES.
+However, your terrain mesh index buffers are generated with standard layout rules meant for triangles inside TerrainChunk::createMesh and TerrainChunk::generateIndices. When OpenGL is given a shader structure that includes a Tessellation Evaluation Shader (TES), drawing with standard GL_TRIANGLES breaks pipeline execution. Conversely, if you haven't explicitly declared glPatchParameteri(GL_PATCH_VERTICES, 3); before the call, sending GL_PATCHES to a pipeline expecting triangles causes the driver to drop the draw calls completely.
+The result is that your vertices stay flat at y=0 or fail to rasterize entirely, making the terrain completely transparent/invisible, while your CPU physics code continues reading the true m_heightmap float array underneath.
+
+How to Fix It
+
+
+Solution 1: Turn off Tessellation (The Quick Fix)
+
+Go into your World Settings → PBR Landscape Splat Layers panel in the UI. Find the GPU Tessellation sliders and set both Tessellation Outer and Tessellation Inner to 0.0. This will force terrainSplatTessEnabled() to return false, causing the engine to fall back onto the stable standard GL_TRIANGLES path.
+
+Solution 2: Fix the OpenGL Patch State (The Code Fix)
+
+If you want to keep using GPU tessellation, you must tell the OpenGL driver how many vertices make up a single patch container before you loop through and draw your chunks.
+Open Terrain.cpp, find the Terrain::renderSplat method, and add glPatchParameteri right before the chunk draw loop:
+cpp
+// ... inside Terrain::renderSplat right before drawing visible chunks
+
+const GLenum prim = terrainSplatTessEnabled() ? GL_PATCHES : GL_TRIANGLES;
+
+if (prim == GL_PATCHES) {
+    // Tell the driver that each tessellation patch contains 3 control vertices (a triangle)
+    glPatchParameteri(GL_PATCH_VERTICES, 3); 
+}
+
+for (const auto* chunk : visibleChunks) {
+    glBindVertexArray(chunk->getVAO());
+    glDrawElements(prim, chunk->getIndexCount(), GL_UNSIGNED_INT, nullptr);
+}
+glBindVertexArray(0);
+Use code with caution.
+
+Solution 3: Verify Your Splat Shader Toggle
+
+If turning down tessellation doesn't instantly make the terrain pop back into view, your custom splat shader program might have simply failed to compile or bind.
+Go to World Settings → Terrain panel and look at the "Multi-Layer Splat Shading Path" checkbox. Try unchecking it to bypass the modern splat path. This safely drops your system back to the legacy Unreal-style RVT (Runtime Virtual Texture) material atlas path (initTerrainShader), which uses standard vertex shaders and is less susceptible to primitive topology state issues.
+

@@ -1,5 +1,3 @@
-
-
 # RTT Engine — 3D Engine
 
 ![C++](https://img.shields.io/badge/C%2B%2B-17-blue)
@@ -29,7 +27,7 @@ GPU profiler and GPS simulation) and runs its main loop.
 ---
 ## 🆕 What's New
 
-- **Full test suite green** — 905 tests across 143 suites pass (`make test`); the engine self-check gate runs the same suite before boot.
+- **Full test suite green** — the full suite passes (`make test`); the engine self-check gate runs the same suite before boot.
 - **Config-driven engine** — `engine_config.json` drives the character, NPC roster, terrain (chunk size, resolution, height scale, heightmap), terrain material layers, terrain splat PBR (POM / normals / tessellation), vegetation densities, physics, render settings, atmosphere and world objects. `config/world_objects.json` stays in sync with the `world_objects` section (enforced by a test).
 - **GL ↔ Vulkan parity** — OpenGL and Vulkan render the same scenes to identical pixels (verified headless via offscreen readback), including instanced rendering, depth, FSR3 EASU + RCAS, motion vectors and SSAO.
 - **Vulkan GPU skinning** — 4-bone linear blend skinning in the Vulkan path (descriptor set + triple-buffered skinned vertex SSBO), matching the OpenGL shader.
@@ -39,27 +37,25 @@ GPU profiler and GPS simulation) and runs its main loop.
 - **Geospatial tooling** — built-in HTTP status server with an HTML viewer, NMEA feed management, Geo terminal commands and proximity safety geofencing.
 
 ---
-## Current focus on engine GIF
-  
-**Hardware Constraint Note**: All benchmarking and tests are conducted on a low-specification machine **AMD Ryzen 3700U with Radeon Vega 10 Integrated Graphics**. This engine has been highly optimized specifically for this hardware architecture. Because this integrated card shares system memory and features exceptionally rigid memory-layout constraints, minor programmatic inaccuracies or oversized data transfers easily trigger full VRAM saturation and GPU driver context losses (crashes). Therefore, data systems—such as our virtualized geometry pipeline—are completely GPU-driven and written using strict, high-performance C++ memory layouts. On discrete, higher-tier desktop graphics cards, the performance will scale substantially higher, but our primary development philosophy remains strictly bound to extracting maximum performance from constrained, low-spec hardware
+## 🎬 Demos
 
-**NOTE** GIFs take time to load due to being heavy uncompressed files >2mb. The physics system now has unit test coverage (collision, constraints, character controller, floor snap); editor-side physics authoring is still a work in progress.
+**Hardware Constraint Note**: All benchmarking and tests run on a low-specification machine, an **AMD Ryzen 3700U with Radeon Vega 10 integrated graphics**. The engine is highly optimized for this hardware. This integrated graphics chip shares system memory and has tight memory-layout limits. Small programmatic errors or oversized data transfers can fill video memory and cause a GPU driver context loss (a crash). Therefore data systems, such as the virtualized geometry pipeline, are fully GPU-driven and use strict, high-performance C++ memory layouts. On discrete desktop graphics cards, performance will scale much higher. Our main development goal stays focused on getting maximum performance from constrained, low-spec hardware.
 
+**NOTE** GIFs take time to load because they are heavy, uncompressed files over 2 MB. The physics system now has unit test coverage (collision, constraints, character controller, floor snap). Editor-side physics authoring is still a work in progress.
 
-(Engine core) NPC tests. this test uses wasd spceifically single direction key W for driving motion. Near grazing smear of the terrain ... looks better from far looks worse closer to the terrain but solves the artifact stretching issue by re-projecting uv on cliffs or high points instead of strecthing the texture causing the artifact where cliffs look smeared or stretched. 
-
+**NPC locomotion test** — the character moves forward on key W. The terrain surface is smooth at a distance and rougher up close. Re-projecting UVs on cliffs and high points removes stretched textures.
 
   <img width="400" height="225" alt="2026-11-07 07-55-38" src="https://github.com/user-attachments/assets/01eccd9c-40a8-4fb9-9f7e-91b0dbef2a7b" />
 
   <img width="400" height="225" alt="2026-11-07 08-09-49(1)(1)" src="https://github.com/user-attachments/assets/33651606-72c9-46c1-868e-08715d0584ae" />
 
-(Engine core) Cam tests & Animation Tests (Motion matching...the question: is the kd-tree i.e avx2 available, selecting correct poses?)
+**Camera and animation tests** — third-person camera follow and motion matching. The KD-tree pose search uses the AVX2 path when the CPU supports it.
 
   <img width="400" height="225" alt="2026-11-08 17-17-35" src="https://github.com/user-attachments/assets/561496e6-fabd-419a-bbe3-bf4e3064e2c6" />
   
   <img width="400" height="225" alt="2026-11-08 18-40-24" src="https://github.com/user-attachments/assets/bd1759fa-2215-469a-85e7-522d28c713c0" />
 
-(Engine core) visual debug and benchmark panel for animation i.e skeletal pose, Leg inverse-kinematic, hips-cervical dampening for steeper slopes do they drop to reasonable limits to avoid stretching from legs trying to correct feet when planting to the floor its a bit tricky to do because terrains can differ and its not always true if terrain is not a flat surface which brings in the physics system using continuous collision detection and using  raycast from object/model to floor for each lock and release (Left foot -> <-right foot) to test how far off the ground the model is and continuously detect a contact point for each foot planting should help alot i would think although tunneling could be an issue if an object is moving too fast it could appear like its shaking violently or sliding are possible bugs which i  may face with this approach but its better for future proof and robust animations.. anyway heres some gifs :)
+**Animation debug panel** — live skeletal pose, leg inverse kinematics and hip-cervical damping for steep slopes. Each foot lock and release casts a ray from the model to the floor to find the ground distance and contact point. Continuous collision detection (CCD) should make this robust on uneven terrain, but tunneling is still a risk when objects move very fast.
 
 <img width="214" height="120" alt="Adobe Express - sk3(1)" src="https://github.com/user-attachments/assets/fb0289cc-944a-4cb8-adfb-6b230547861e" />
 
@@ -139,13 +135,13 @@ sudo apt install build-essential git \
 ### Build
 
 ```bash
-cd "3D GAME ENGINE"
+cd path/to/repo
 make            # Build bin/test_runner + bin/engine (debug, -g -O0 -DDEBUG)
 make editor     # Also build bin/editor_app (ImGui editor application)
 make engine     # Build just bin/engine (self-check + engine entry point)
 ```
 
-`make` (default) builds **both** the test runner and the engine app. The engine app's `main` lives in `test.cpp`; it runs the 905-test self-check first, then boots the engine. `make editor` additionally builds `src/editor_main.cpp` → `bin/editor_app`.
+`make` (default) builds **both** the test runner and the engine app. The engine app's `main` lives in `test.cpp`; it runs the full test self-check first, then boots the engine. `make editor` additionally builds `src/editor_main.cpp` → `bin/editor_app`.
 
 ### Run the Engine (interactive)
 
@@ -155,7 +151,7 @@ make run            # build (if needed) + run bin/engine
 ./bin/engine --graphics vulkan   # force high-quality Vulkan backend (next launch)
 ```
 
-This builds `bin/engine`, runs the full 905-test self-check, and — if everything
+This builds `bin/engine`, runs the full test self-check, and — if everything
 passes — opens the engine window. Boot into the scripted cinematic demo; press any
 movement key to take control.
 
@@ -185,7 +181,7 @@ make editor   # builds bin/editor_app (ImGui editor, own entry point)
 ### Run Tests
 
 ```bash
-make test        # run all 905 tests across 143 suites
+make test        # run the full test suite
 make test-list   # list every test
 ```
 
@@ -212,7 +208,7 @@ These are small, self-contained programs built from `tests/` and ship in `bin/`:
 | `make geoterrain-test` | `bin/geoterrain_test` | GeoTerrain Phase 5 terrain-integration demo |
 | `make test-terrain-pipeline` | — (gtest filter) | Heightfield sampling + RVT-baking pipeline tests |
 | `make repro_static_destruction` | `bin/repro_static_destruction` | Static-destruction crash regression guard (SIGSEGV = regression) |
-| `make bench_soa_cache` | `bin/bench_soa_cache` | Headless micro-benchmark (NOT part of the 905-gate) |
+| `make bench_soa_cache` | `bin/bench_soa_cache` | Headless micro-benchmark (not part of the test gate) |
 
 The terrain-pipeline regression guard (`geoterrain-test` / `repro_static_destruction`)
 covers the terrain heightfield + world-object asset-invariant suites.
@@ -277,8 +273,8 @@ renderer/         Renderer, DeferredRenderer, SSAO, SSR, post-processing (bloom/
 rhi/              Render Hardware Interface: RHI.h + OpenGL/Vulkan backends, GLSL→SPIR-V shaders
 shaderSystem/     Shader loading, skybox, terrain splat, PBR, post-processing
 src/              Editor application main (editor_main.cpp), renderer GLAD loader
-tests/            Google Test suite (unit + integration; 905 tests / 143 suites)
-tools/            Utility scripts (vtf_to_jpg.py)
+tests/            Google Test suite (unit + integration)
+tools/            Utility scripts (imgui_stack_audit.py, vtf_to_jpg.py)
 utils/            FBXLoader, ModelPlacer helpers
 world/            Terrain, vegetation, world objects
 config/           Runtime configuration (cvars.ini, graphics_api.cfg, scene.json)
@@ -288,7 +284,7 @@ build/            Object files + SPIR-V shaders (generated)
 ```
 
 **Entry points**
-- `test.cpp` — full engine entry point (`make run` / `make engine`): runs the 905-test self-check, then boots the engine main loop.
+- `test.cpp` — full engine entry point (`make run` / `make engine`): runs the full test self-check, then boots the engine main loop.
 - `src/editor_main.cpp` — ImGui editor application entry point (`make editor`).
 - `tests/test_main.cpp` — Google Test `main()` for the test runner (`make test`).
 

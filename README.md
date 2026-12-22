@@ -47,6 +47,11 @@ GPU profiler and GPS simulation) and runs its main loop.
   
   <img width="400" height="225" alt="2026-11-08 18-40-24" src="https://github.com/user-attachments/assets/bd1759fa-2215-469a-85e7-522d28c713c0" />
 
+(Engine core) visual debug and benchmark panel for animation i.e skeletal pose, Leg inverse-kinematic, hips-cervical dampening for steeper slopes do they drop to reasonable limits to avoid stretching from legs trying to correct feet when planting to the floor its a bit tricky to do because terrains can differ and its not always true if terrain is not a flat surface which brings in the physics system using continuous collision detection and using  raycast from object/model to floor for each lock and release (Left foot -> <-right foot) to test how far off the ground the model is and continuously detect a contact point for each foot planting should help alot i would think although tunneling could be an issue if an object is moving too fast it could appear like its shaking violently or sliding are possible bugs which i  may face with this approach but its better for future proof and robust animations.. anyway heres some gifs :)
+
+<img width="400" height="225" alt="sk(1)(1)" src="https://github.com/user-attachments/assets/481d119d-fc93-4cb7-8a62-a2a9bddd5fa3" />
+
+<img width="400" height="225" alt="sk2(1)(1)" src="https://github.com/user-attachments/assets/2c3ba208-9a3b-4563-98c5-6fe1378580c4" />
 
 
 ---
